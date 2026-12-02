@@ -1,0 +1,618 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import antigravitySubagentExtension, {
+  ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_PROVIDER_API,
+  ANTIGRAVITY_PROVIDER_ID,
+  AgyStreamAccumulator,
+  MAX_PROMPT_ARG_BYTES,
+  buildAgyArgs,
+  buildAgyEnv,
+  extractProviderPrompt,
+  formatProgressText,
+  formatToolResult,
+  isUnmodifiedExecutable,
+  parseAgyStreamLine,
+  parseSlashCommandArgs,
+  resolveAgyBinary,
+  runAgySubagent,
+  streamAntigravityProvider,
+  validateInvocationParams,
+} from "./antigravity-subagent.ts";
+
+let tmpRoot = "";
+
+function makeExecutable(filePath: string, content: Buffer | string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content);
+  fs.chmodSync(filePath, 0o755);
+}
+
+beforeAll(() => {
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-subagent-test-"));
+});
+
+afterAll(() => {
+  if (tmpRoot) {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+describe("isUnmodifiedExecutable & resolveAgyBinary", () => {
+  test("accepts native ELF header binary and rejects shebang scripts or shim paths", () => {
+    const elfBin = path.join(tmpRoot, "realbin", "agy");
+    const scriptBin = path.join(tmpRoot, "scriptbin", "agy");
+    const shimDirBin = path.join(tmpRoot, "shim", "agy");
+
+    makeExecutable(elfBin, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]));
+    makeExecutable(scriptBin, "#!/usr/bin/env python3\nprint('shim')\n");
+    makeExecutable(shimDirBin, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]));
+
+    expect(isUnmodifiedExecutable(elfBin)).toBe(true);
+    expect(isUnmodifiedExecutable(scriptBin)).toBe(false);
+    expect(isUnmodifiedExecutable(shimDirBin)).toBe(false);
+    expect(isUnmodifiedExecutable(path.join(tmpRoot, "missing"))).toBe(false);
+  });
+
+  test("resolves PATH skipping script shims and falls back to highest semver in ~/.omp", () => {
+    const fakeHome = path.join(tmpRoot, "home-fallback");
+    const v1 = path.join(fakeHome, ".omp", "antigravity-cli", "bin", "1.5.18", "agy");
+    const v2 = path.join(fakeHome, ".omp", "antigravity-cli", "bin", "1.5.22", "agy");
+    const pathShimDir = path.join(tmpRoot, "path-shim");
+    const pathRealDir = path.join(tmpRoot, "path-real");
+
+    makeExecutable(v1, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+    makeExecutable(v2, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+    makeExecutable(path.join(pathShimDir, "agy"), "#!/bin/sh\necho nope\n");
+    makeExecutable(path.join(pathRealDir, "agy"), Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+
+    // PATH with shim first skips shim and picks real binary.
+    expect(
+      resolveAgyBinary({
+        env: { PATH: `${pathShimDir}${path.delimiter}${pathRealDir}` },
+        homeDir: fakeHome,
+      })
+    ).toBe(path.join(pathRealDir, "agy"));
+
+    // Empty PATH falls back to highest semver under ~/.omp/antigravity-cli/bin.
+    expect(
+      resolveAgyBinary({
+        env: { PATH: pathShimDir },
+        homeDir: fakeHome,
+      })
+    ).toBe(v2);
+
+    // Explicit AGY_BIN pointing to a script fails closed instead of falling back.
+    expect(() =>
+      resolveAgyBinary({
+        env: {
+          AGY_BIN: path.join(pathShimDir, "agy"),
+          PATH: pathRealDir,
+        },
+        homeDir: fakeHome,
+      })
+    ).toThrow(/wrapper script|unmodified/i);
+  });
+});
+
+describe("buildAgyEnv", () => {
+  test("strips OMP file-auth marker and PI_AGY_PATH while preserving normal env", () => {
+    const cleaned = buildAgyEnv({
+      HOME: "/home/alice",
+      PATH: "/usr/bin",
+      SSH_TTY: "omp-agy-file-auth",
+      PI_AGY_PATH: "/tmp/fake-shim",
+    });
+    expect(cleaned.HOME).toBe("/home/alice");
+    expect(cleaned.SSH_TTY).toBeUndefined();
+    expect(cleaned.PI_AGY_PATH).toBeUndefined();
+
+    const realSsh = buildAgyEnv({
+      HOME: "/home/alice",
+      SSH_TTY: "/dev/pts/4",
+    });
+    expect(realSsh.SSH_TTY).toBe("/dev/pts/4");
+  });
+});
+
+describe("validateInvocationParams & buildAgyArgs", () => {
+  test("builds compliant headless stream-json args and rejects bridge/flag-injection", () => {
+    const workdir = path.join(tmpRoot, "work");
+    const extraDir = path.join(tmpRoot, "extra");
+    fs.mkdirSync(workdir, { recursive: true });
+    fs.mkdirSync(extraDir, { recursive: true });
+
+    const convId = "a309c123-a211-42da-b39a-9b9bef24cea4";
+    const validated = validateInvocationParams(
+      {
+        prompt: "- leading dash prompt",
+        cwd: workdir,
+        model: "gemini-4-neon-high",
+        effort: "xhigh",
+        mode: "plan",
+        conversation_id: convId,
+        add_dirs: [extraDir],
+        sandbox: true,
+        timeout_seconds: 120,
+      },
+      tmpRoot
+    );
+
+    const args = buildAgyArgs(validated);
+    expect(args).toEqual([
+      "--print=- leading dash prompt",
+      "--output-format=stream-json",
+      "--print-timeout=120s",
+      "--disable-slash-commands",
+      "--model=gemini-4-neon-high",
+      "--effort=xhigh",
+      "--mode=plan",
+      `--conversation=${convId}`,
+      "--sandbox",
+      `--add-dir=${extraDir}`,
+    ]);
+
+    // Explicitly verify forbidden proxy/bypass flags are never emitted.
+    const joined = args.join(" ");
+    expect(joined).not.toContain("--gemini-dir");
+    expect(joined).not.toContain("--app-data-dir");
+    expect(joined).not.toContain("--ide-mcp-port");
+    expect(joined).not.toContain("bridge");
+  });
+
+  test("rejects bridge agent, invalid UUID, leading-dash model, and oversized prompts", () => {
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", agent: "bridge" }, tmpRoot)
+    ).toThrow(/bridge/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", agent: "BRIDGE" }, tmpRoot)
+    ).toThrow(/bridge/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", conversation_id: "not-a-uuid" }, tmpRoot)
+    ).toThrow(/UUID/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", model: "--inject" }, tmpRoot)
+    ).toThrow(/Invalid model/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", mode: "yolo" }, tmpRoot)
+    ).toThrow(/Invalid mode/i);
+    expect(() =>
+      validateInvocationParams(
+        { prompt: "a".repeat(MAX_PROMPT_ARG_BYTES + 10) },
+        tmpRoot
+      )
+    ).toThrow(/safety cap/i);
+  });
+});
+
+describe("parseAgyStreamLine & AgyStreamAccumulator", () => {
+  test("accumulates real Antigravity stream-json sequence including tool steps and usage", () => {
+    const lines = [
+      JSON.stringify({
+        event: "init",
+        conversation_id: "dc6c43bb-b67c-4442-bd70-96b37b8738a4",
+        init: {
+          model: "gemini-4-carbon-low",
+          cwd: "/tmp/repo",
+          tools: ["run_command", "view_file"],
+          permission_mode: "always-proceed",
+        },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "dc6c43bb-b67c-4442-bd70-96b37b8738a4",
+          step_index: 2,
+          state: "ACTIVE",
+          step_type: "tool",
+          tool_name: "run_command",
+          tool_info: {
+            name: "run_command",
+            parameters: { CommandLine: "git status" },
+          },
+        },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "dc6c43bb-b67c-4442-bd70-96b37b8738a4",
+          step_index: 2,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "run_command",
+        },
+      }),
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "dc6c43bb-b67c-4442-bd70-96b37b8738a4",
+          step_index: 3,
+          state: "ACTIVE",
+          step_type: "agent_response",
+          text_delta: "All clean.",
+        },
+      }),
+      JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "dc6c43bb-b67c-4442-bd70-96b37b8738a4",
+          status: "SUCCESS",
+          response: "All clean.\n",
+          duration_seconds: 4.2,
+          num_turns: 1,
+          usage: {
+            input_tokens: 1200,
+            output_tokens: 12,
+            thinking_tokens: 0,
+            cache_read_tokens: 900,
+            total_tokens: 1212,
+          },
+        },
+      }),
+    ];
+
+    const acc = new AgyStreamAccumulator();
+    for (const line of lines) {
+      const ev = parseAgyStreamLine(line);
+      expect(ev).not.toBeNull();
+      acc.ingest(ev!);
+      if (ev!.event === "step_update" && ev!.state === "ACTIVE" && ev!.stepType === "tool") {
+        const snap = acc.snapshot(1.5);
+        expect(snap.phase).toBe("tool");
+        expect(formatProgressText(snap)).toContain("Running run_command: git status");
+      }
+    }
+
+    expect(acc.conversationId).toBe("dc6c43bb-b67c-4442-bd70-96b37b8738a4");
+    expect(acc.model).toBe("gemini-4-carbon-low");
+    expect(acc.toolsUsed).toEqual(["run_command"]);
+    expect(acc.result?.status).toBe("SUCCESS");
+
+    const rendered = formatToolResult({
+      ok: true,
+      binary: "/usr/bin/agy",
+      conversationId: acc.conversationId,
+      model: acc.model,
+      cwd: acc.cwd,
+      response: acc.result!.response,
+      exitCode: 0,
+      timedOut: false,
+      aborted: false,
+      durationSeconds: acc.result!.durationSeconds,
+      numTurns: acc.result!.numTurns,
+      toolsUsed: acc.toolsUsed,
+      usage: acc.result!.usage,
+      stderrTail: "",
+    });
+    expect(rendered).toContain("All clean.");
+    expect(rendered).toContain("conversation_id=dc6c43bb-b67c-4442-bd70-96b37b8738a4");
+    expect(rendered).toContain("tools_used=1");
+    expect(rendered).toContain("cache_read=900");
+  });
+});
+
+describe("parseSlashCommandArgs", () => {
+  test("parses flags, --continue, and prompt", () => {
+    const conv = "a309c123-a211-42da-b39a-9b9bef24cea4";
+    const parsed = parseSlashCommandArgs(
+      '--model=gemini-4-neon-high --mode plan --continue --sandbox "fix the parser"',
+      conv
+    );
+    expect(parsed.model).toBe("gemini-4-neon-high");
+    expect(parsed.mode).toBe("plan");
+    expect(parsed.conversation_id).toBe(conv);
+    expect(parsed.sandbox).toBe(true);
+    expect(parsed.prompt).toBe("fix the parser");
+
+    expect(() => parseSlashCommandArgs("--continue hello")).toThrow(/No previous/i);
+    expect(() => parseSlashCommandArgs("--unknown foo")).toThrow(/Unknown/i);
+  });
+});
+
+describe("runAgySubagent hermetic subprocess tests", () => {
+  test("streams progress and returns structured success from a subprocess", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-ok.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '{"event":"init","conversation_id":"11111111-1111-4111-8111-111111111111","init":{"model":"gemini-4-neon-high","cwd":"%s","tools":["run_command"],"permission_mode":"auto"}}\\n' "$PWD"
+printf '{"event":"step_update","step_update":{"conversation_id":"11111111-1111-4111-8111-111111111111","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"/tmp/a.ts"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"11111111-1111-4111-8111-111111111111","step_index":1,"state":"DONE","step_type":"tool","tool_name":"view_file"}}\\n'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"11111111-1111-4111-8111-111111111111","status":"SUCCESS","response":"Done via native tools.\\n","duration_seconds":1.2,"num_turns":1,"usage":{"input_tokens":500,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":520}}}'
+`
+    );
+
+    const progressPhases: string[] = [];
+    const params = validateInvocationParams({ prompt: "check a.ts" }, tmpRoot);
+    const summary = await runAgySubagent(params, {
+      binary: stub,
+      onProgress: (snap) => progressPhases.push(snap.phase),
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(summary.conversationId).toBe("11111111-1111-4111-8111-111111111111");
+    expect(summary.toolsUsed).toEqual(["view_file"]);
+    expect(summary.response).toBe("Done via native tools.\n");
+    expect(progressPhases).toContain("tool");
+  });
+
+  test("propagates structured ERROR and stderr without swallowing failure", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-err.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+echo "plain stdout error line"
+echo "diagnostic stderr line" >&2
+printf '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection","duration_seconds":0,"num_turns":0,"finished_reason":"error"}}\\n'
+exit 1
+`
+    );
+
+    const params = validateInvocationParams({ prompt: "hello" }, tmpRoot);
+    const summary = await runAgySubagent(params, { binary: stub });
+
+    expect(summary.ok).toBe(false);
+    expect(summary.exitCode).toBe(1);
+    expect(summary.error).toContain("invalid model selection");
+    expect(summary.stderrTail).toContain("diagnostic stderr line");
+    expect(formatToolResult(summary)).toContain("Antigravity error: invalid model selection");
+  });
+
+  test("honors AbortSignal and terminates child process promptly", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-hang.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '{"event":"init","conversation_id":"22222222-2222-4222-8222-222222222222","init":{"model":"gemini-4-neon-high","cwd":"%s","tools":[],"permission_mode":"auto"}}\\n' "$PWD"
+sleep 30
+`
+    );
+
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 120);
+
+    const params = validateInvocationParams({ prompt: "slow" }, tmpRoot);
+    const summary = await runAgySubagent(params, {
+      binary: stub,
+      signal: controller.signal,
+    });
+
+    expect(summary.ok).toBe(false);
+    expect(summary.aborted).toBe(true);
+    expect(summary.error).toContain("Aborted");
+  });
+
+  test("fails closed if subprocess exits 0 without emitting a stream-json result event", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-noresult.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+echo "not valid stream json"
+exit 0
+`
+    );
+
+    const params = validateInvocationParams({ prompt: "hello" }, tmpRoot);
+    const summary = await runAgySubagent(params, { binary: stub });
+
+    expect(summary.ok).toBe(false);
+    expect(summary.exitCode).toBe(0);
+    expect(summary.error).toContain("without emitting a stream-json result event");
+  });
+});
+
+describe("extractProviderPrompt & streamAntigravityProvider", () => {
+  test("strips system-reminder/custom messages and resumes native agy conversationId", () => {
+    const fresh = extractProviderPrompt([
+      { role: "custom", content: "<system-reminder>call todo first</system-reminder>" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<system-reminder>hidden</system-reminder>Inspect foo.ts" },
+        ],
+      },
+    ]);
+    expect(fresh).toEqual({ prompt: "Inspect foo.ts" });
+
+    const convId = "11111111-1111-4111-8111-111111111111";
+    const resumed = extractProviderPrompt([
+      { role: "user", content: "First turn" },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "First reply" }],
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+      { role: "custom", content: "ignored prelude" },
+      { role: "user", content: "Second turn" },
+    ]);
+    expect(resumed).toEqual({ prompt: "Second turn", conversationId: convId });
+
+    const handoff = extractProviderPrompt([
+      { role: "user", content: "Earlier question" },
+      { role: "assistant", content: [{ type: "text", text: "Answer from Claude" }] },
+      { role: "user", content: "Now continue in Antigravity" },
+    ]);
+    expect(handoff.conversationId).toBeUndefined();
+    expect(handoff.prompt).toContain("Earlier question");
+    expect(handoff.prompt).toContain("Answer from Claude");
+    expect(handoff.prompt).toContain("Now continue in Antigravity");
+  });
+
+  test("streams native agy tool progress + text deltas without forwarding OMP systemPrompt/tools or emitting toolCalls", async () => {
+    const argvDump = path.join(tmpRoot, "provider-argv.txt");
+    const stub = path.join(tmpRoot, "fake-agy-provider.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "${argvDump}"
+printf '{"event":"init","conversation_id":"33333333-3333-4333-8333-333333333333","init":{"model":"gemini-4-neon-high","cwd":"%s","tools":["run_command"],"permission_mode":"always-proceed"}}\\n' "$PWD"
+printf '{"event":"step_update","step_update":{"conversation_id":"33333333-3333-4333-8333-333333333333","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"33333333-3333-4333-8333-333333333333","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"33333333-3333-4333-8333-333333333333","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"33333333-3333-4333-8333-333333333333","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"world"}}\\n'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-4333-8333-333333333333","status":"SUCCESS","response":"Hello world","duration_seconds":1.0,"num_turns":1,"usage":{"input_tokens":1000,"output_tokens":10,"thinking_tokens":5,"cache_read_tokens":800,"total_tokens":1010}}}'
+`
+    );
+
+    const stream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon-high",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      {
+        // Huge 300 KB OMP systemPrompt and OMP tools must NEVER be forwarded to agy.
+        systemPrompt: ["X".repeat(300_000)],
+        tools: [{ name: "bash", description: "omp bash" }],
+        messages: [{ role: "user", content: "Say hello" }],
+      },
+      { cwd: tmpRoot, binary: stub }
+    );
+
+    const eventTypes: string[] = [];
+    for await (const ev of stream) {
+      eventTypes.push(ev.type);
+    }
+    const finalMsg = await stream.result();
+
+    expect(eventTypes).toContain("start");
+    expect(eventTypes).toContain("thinking_delta");
+    expect(eventTypes).toContain("text_delta");
+    expect(eventTypes.at(-1)).toBe("done");
+    expect(eventTypes.some((t) => t.startsWith("toolcall"))).toBe(false);
+
+    expect(finalMsg.stopReason).toBe("stop");
+    expect(finalMsg.providerPayload).toEqual({
+      type: "antigravityHeadless",
+      conversationId: "33333333-3333-4333-8333-333333333333",
+    });
+    expect(finalMsg.content).toEqual([
+      { type: "thinking", thinking: "[agy: run_command] ls\n" },
+      { type: "text", text: "Hello world" },
+    ]);
+    expect(finalMsg.usage.input).toBe(1000);
+    expect(finalMsg.usage.output).toBe(10);
+    expect(finalMsg.usage.cacheRead).toBe(800);
+    expect(finalMsg.usage.reasoningTokens).toBe(5);
+
+    const passedArgv = fs.readFileSync(argvDump, "utf8");
+    expect(passedArgv).toContain("--print=Say hello");
+    expect(passedArgv).toContain("--model=gemini-4-neon-high");
+    expect(passedArgv).not.toContain("XXXX");
+    expect(passedArgv).not.toContain("--gemini-dir");
+    expect(passedArgv).not.toContain("--ide-mcp-port");
+    expect(passedArgv).not.toContain("bridge");
+  });
+
+  test("emits error terminal event when agy fails", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-provider-fail.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"auth expired","duration_seconds":0,"num_turns":0}}'
+exit 1
+`
+    );
+
+    const stream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon-high",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      { messages: [{ role: "user", content: "hi" }] },
+      { cwd: tmpRoot, binary: stub }
+    );
+
+    const events: string[] = [];
+    for await (const ev of stream) {
+      events.push(ev.type);
+    }
+    const finalMsg = await stream.result();
+    expect(events.at(-1)).toBe("error");
+    expect(finalMsg.stopReason).toBe("error");
+    expect(finalMsg.errorMessage).toContain("auth expired");
+  });
+});
+
+describe("antigravitySubagentExtension OMP wiring", () => {
+  test("registers compliant antigravity provider, active tool, /agy command, and unregisters antigravity-cli", async () => {
+    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const tools = new Map<string, Record<string, unknown>>();
+    const commands = new Map<string, Record<string, unknown>>();
+    const providers = new Map<string, Record<string, unknown>>();
+    const unregistered: string[] = [];
+
+    const stubTypebox = {
+      Object: (props: Record<string, unknown>) => ({ type: "object", props }),
+      String: (opts?: Record<string, unknown>) => ({ type: "string", opts }),
+      Number: (opts?: Record<string, unknown>) => ({ type: "number", opts }),
+      Boolean: (opts?: Record<string, unknown>) => ({ type: "boolean", opts }),
+      Array: (item: unknown) => ({ type: "array", item }),
+      Optional: (schema: unknown) => ({ optional: true, schema }),
+      Union: (variants: unknown[]) => ({ union: variants }),
+      Literal: (value: string) => ({ literal: value }),
+    };
+
+    antigravitySubagentExtension({
+      typebox: { Type: stubTypebox },
+      on: (event, handler) => {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      registerTool: (def) => {
+        tools.set(String(def.name), def);
+      },
+      registerCommand: (name, def) => {
+        commands.set(name, def);
+      },
+      registerProvider: (name, cfg) => {
+        providers.set(name, cfg);
+      },
+      unregisterProvider: (name) => {
+        unregistered.push(name);
+      },
+    });
+
+    expect(providers.has(ANTIGRAVITY_PROVIDER_ID)).toBe(true);
+    const prov = providers.get(ANTIGRAVITY_PROVIDER_ID)!;
+    expect(prov.api).toBe(ANTIGRAVITY_PROVIDER_API);
+    expect(prov.apiKey).toBe("native-agy-auth");
+    expect(prov.oauth).toBeUndefined();
+    expect(prov.models).toBe(ANTIGRAVITY_MODELS);
+    expect(typeof prov.streamSimple).toBe("function");
+
+    expect(tools.has("antigravity")).toBe(true);
+    expect(tools.get("antigravity")?.defaultInactive).toBeUndefined();
+    expect(commands.has("agy")).toBe(true);
+
+    // Firing session_start must unregister the built-in non-compliant model proxy provider.
+    for (const fn of handlers.get("session_start") ?? []) {
+      fn();
+    }
+    expect(unregistered).toEqual(["antigravity-cli"]);
+
+    // Tool execute rejects bridge agent cleanly without launching a process.
+    const execute = tools.get("antigravity")?.execute as (
+      id: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate: undefined,
+      ctx: { cwd: string }
+    ) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>;
+
+    const res = await execute(
+      "call-1",
+      { prompt: "test", agent: "bridge" },
+      undefined,
+      undefined,
+      { cwd: tmpRoot }
+    );
+    expect(res.isError).toBe(true);
+    expect(res.content[0]?.text).toContain("bridge");
+  });
+});
