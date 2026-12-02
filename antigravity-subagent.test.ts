@@ -18,6 +18,7 @@ import antigravitySubagentExtension, {
   parseAgyStreamLine,
   parseSlashCommandArgs,
   resolveAgyBinary,
+  resolveProviderEffort,
   runAgySubagent,
   streamAntigravityProvider,
   validateInvocationParams,
@@ -404,7 +405,40 @@ exit 0
   });
 });
 
-describe("extractProviderPrompt & streamAntigravityProvider", () => {
+describe("extractProviderPrompt, resolveProviderEffort & streamAntigravityProvider", () => {
+  test("resolves OMP reasoning levels cleanly against each model's agy effort ladder", () => {
+    const neon = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon")!;
+    const carbon = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-carbon")!;
+    const orch = ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")!;
+
+    expect(ANTIGRAVITY_MODELS.length).toBe(8);
+    expect(neon.reasoning).toBe(true);
+    expect(neon.thinking?.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(carbon.thinking?.efforts).toEqual(["low", "medium", "high"]);
+    expect(orch.reasoning).toBe(false);
+    expect(orch.thinking).toBeUndefined();
+
+    const makeModel = (m: (typeof ANTIGRAVITY_MODELS)[number]) => ({
+      id: m.id,
+      api: ANTIGRAVITY_PROVIDER_API,
+      provider: ANTIGRAVITY_PROVIDER_ID,
+      thinking: m.thinking,
+    });
+
+    expect(resolveProviderEffort(makeModel(neon), "xhigh")).toBe("xhigh");
+    expect(resolveProviderEffort(makeModel(neon), "low")).toBe("low");
+    expect(resolveProviderEffort(makeModel(neon), "minimal")).toBe("low");
+    expect(resolveProviderEffort(makeModel(neon), "max")).toBe("xhigh");
+    expect(resolveProviderEffort(makeModel(neon), undefined)).toBe("high");
+
+    // Carbon maxes out at high; xhigh/max clamp cleanly instead of failing agy.
+    expect(resolveProviderEffort(makeModel(carbon), "xhigh")).toBe("high");
+    expect(resolveProviderEffort(makeModel(carbon), "medium")).toBe("medium");
+
+    // Orchestrators do not support --effort and must omit it.
+    expect(resolveProviderEffort(makeModel(orch), "high")).toBeUndefined();
+  });
+
   test("strips system-reminder/custom messages and resumes native agy conversationId", () => {
     const fresh = extractProviderPrompt([
       { role: "custom", content: "<system-reminder>call todo first</system-reminder>" },
@@ -459,7 +493,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
 
     const stream = streamAntigravityProvider(
       {
-        id: "gemini-4-neon-high",
+        id: "gemini-4-neon",
         api: ANTIGRAVITY_PROVIDER_API,
         provider: ANTIGRAVITY_PROVIDER_ID,
       },
@@ -469,7 +503,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
         tools: [{ name: "bash", description: "omp bash" }],
         messages: [{ role: "user", content: "Say hello" }],
       },
-      { cwd: tmpRoot, binary: stub }
+      { cwd: tmpRoot, reasoning: "xhigh", binary: stub }
     );
 
     const eventTypes: string[] = [];
@@ -500,7 +534,8 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
 
     const passedArgv = fs.readFileSync(argvDump, "utf8");
     expect(passedArgv).toContain("--print=Say hello");
-    expect(passedArgv).toContain("--model=gemini-4-neon-high");
+    expect(passedArgv).toContain("--model=gemini-4-neon");
+    expect(passedArgv).toContain("--effort=xhigh");
     expect(passedArgv).not.toContain("XXXX");
     expect(passedArgv).not.toContain("--gemini-dir");
     expect(passedArgv).not.toContain("--ide-mcp-port");

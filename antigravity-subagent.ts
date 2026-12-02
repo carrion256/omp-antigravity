@@ -1112,10 +1112,19 @@ const ANTIGRAVITY_PAYLOAD_TYPE = "antigravityHeadless";
 const MAX_HANDOFF_CONTEXT_CHARS = 24 * 1024;
 const SYSTEM_REMINDER_BLOCK = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
 
+export interface AntigravityThinkingConfig {
+  readonly mode: "effort";
+  readonly efforts: readonly AgyEffort[];
+  readonly defaultLevel: AgyEffort;
+  readonly requiresEffort: true;
+  readonly supportsDisplay: true;
+}
+
 export interface AntigravityProviderModelConfig {
   readonly id: string;
   readonly name: string;
   readonly reasoning: boolean;
+  readonly thinking?: AntigravityThinkingConfig;
   readonly input: readonly ["text"];
   readonly cost: {
     readonly input: number;
@@ -1128,17 +1137,31 @@ export interface AntigravityProviderModelConfig {
 }
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
+const EFFORTS_4: readonly AgyEffort[] = ["low", "medium", "high", "xhigh"];
+const EFFORTS_3: readonly AgyEffort[] = ["low", "medium", "high"];
 
 function agyModel(
   id: string,
   name: string,
+  efforts?: readonly AgyEffort[],
   contextWindow = 1_000_000,
   maxTokens = 65_536
 ): AntigravityProviderModelConfig {
   return {
     id,
     name,
-    reasoning: true,
+    reasoning: efforts !== undefined && efforts.length > 0,
+    ...(efforts && efforts.length > 0
+      ? {
+          thinking: {
+            mode: "effort" as const,
+            efforts,
+            defaultLevel: "high" as const,
+            requiresEffort: true as const,
+            supportsDisplay: true as const,
+          },
+        }
+      : {}),
     input: ["text"],
     cost: ZERO_COST,
     contextWindow,
@@ -1147,27 +1170,71 @@ function agyModel(
 }
 
 export const ANTIGRAVITY_MODELS: readonly AntigravityProviderModelConfig[] = [
-  agyModel("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
-  agyModel("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-  agyModel("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
-  agyModel("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
-  agyModel("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-  agyModel("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
-  agyModel("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
-  agyModel("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
-  agyModel("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-  agyModel("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-  agyModel("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+  agyModel("gemini-4-neon", "Gemini 4 Neon", EFFORTS_4),
+  agyModel("gemini-4-carbon", "Gemini 4 Carbon", EFFORTS_3),
+  agyModel("gemini-4-hydrogen", "Gemini 4 Hydrogen", EFFORTS_4),
+  agyModel("claude-opus-5-5", "Claude Opus 5.5", EFFORTS_3, 200_000, 64_000),
+  agyModel("claude-sonnet-5-5", "Claude Sonnet 5.5", EFFORTS_3, 200_000, 64_000),
   agyModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
   agyModel("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
   agyModel("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
-  agyModel("claude-opus-5-5-high", "Claude Opus 5.5 (High)", 200_000, 64_000),
-  agyModel("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", 200_000, 64_000),
-  agyModel("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", 200_000, 64_000),
-  agyModel("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", 200_000, 64_000),
-  agyModel("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", 200_000, 64_000),
-  agyModel("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", 200_000, 64_000),
 ];
+
+const MODEL_CONFIG_BY_ID: ReadonlyMap<string, AntigravityProviderModelConfig> = new Map(
+  ANTIGRAVITY_MODELS.map((m) => [m.id, m])
+);
+
+const EFFORT_RANK: Readonly<Record<string, number>> = {
+  minimal: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  xhigh: 4,
+  max: 5,
+};
+
+/**
+ * Maps OMP's `options.reasoning` level to a valid `agy --effort` value for `model`.
+ * Returns `undefined` for models that do not support `--effort` (e.g. orchestrators).
+ */
+export function resolveProviderEffort(
+  model: StreamProviderModel,
+  requestedReasoning: string | undefined
+): AgyEffort | undefined {
+  const catalogModel = MODEL_CONFIG_BY_ID.get(model.id);
+  const efforts = model.thinking?.efforts ?? catalogModel?.thinking?.efforts;
+  if (!efforts || efforts.length === 0) {
+    return undefined;
+  }
+
+  const normalized = asNonEmptyString(requestedReasoning)?.toLowerCase();
+  if (!normalized || normalized === "off" || normalized === "none" || normalized === "auto") {
+    const def = model.thinking?.defaultLevel ?? catalogModel?.thinking?.defaultLevel;
+    return def && efforts.includes(def) ? def : efforts[efforts.length - 1];
+  }
+
+  if (efforts.includes(normalized as AgyEffort)) {
+    return normalized as AgyEffort;
+  }
+
+  const reqRank = EFFORT_RANK[normalized];
+  if (reqRank !== undefined) {
+    // Clamp below minimum -> lowest supported; above maximum -> highest supported.
+    let best = efforts[0]!;
+    let bestDist = Math.abs((EFFORT_RANK[best] ?? 0) - reqRank);
+    for (const candidate of efforts) {
+      const dist = Math.abs((EFFORT_RANK[candidate] ?? 0) - reqRank);
+      if (dist < bestDist) {
+        best = candidate;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  const def = model.thinking?.defaultLevel ?? catalogModel?.thinking?.defaultLevel;
+  return def && efforts.includes(def) ? def : efforts[0];
+}
 
 export interface ProviderMessage {
   readonly role?: string;
@@ -1496,6 +1563,10 @@ export interface StreamProviderModel {
   readonly id: string;
   readonly api: string;
   readonly provider: string;
+  readonly thinking?: {
+    readonly efforts?: readonly AgyEffort[];
+    readonly defaultLevel?: AgyEffort;
+  };
 }
 
 export interface StreamProviderContext {
@@ -1506,6 +1577,7 @@ export interface StreamProviderContext {
 
 export interface StreamProviderOptions {
   readonly cwd?: string;
+  readonly reasoning?: string;
   readonly signal?: AbortSignal;
   readonly sessionId?: string;
   readonly binary?: string;
@@ -1640,11 +1712,13 @@ export function streamAntigravityProvider(
   (async () => {
     const extracted = extractProviderPrompt(context.messages ?? []);
     const baseCwd = options?.cwd ?? process.cwd();
+    const effort = resolveProviderEffort(model, options?.reasoning);
     const validated = validateInvocationParams(
       {
         prompt: extracted.prompt,
         cwd: baseCwd,
         model: model.id,
+        effort,
         conversation_id: extracted.conversationId,
         disable_slash_commands: true,
       },
@@ -1790,7 +1864,7 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     model: T.Optional(
       T.String({
         description:
-          "Optional Antigravity model ID (e.g. gemini-4-neon-high, gemini-4-neon-xhigh, gemini-4-carbon-high, gemini-pro-orchestrator-neon, claude-opus-5-5-high). Defaults to user's Antigravity settings.",
+          "Optional Antigravity model ID (e.g. gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5, gemini-pro-orchestrator-neon). Pair with `effort` for reasoning level; defaults to user's Antigravity settings.",
       })
     ),
     effort: T.Optional(

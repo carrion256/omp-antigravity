@@ -19,7 +19,13 @@ This extension runs the unmodified `agy` binary in headless streaming JSON mode 
 ## What it registers in OMP
 
 1. **Provider `antigravity`** (`api: antigravity-headless-harness`):
-   - Exposes all 20 Antigravity models (`antigravity/gemini-4-neon-xhigh`, `antigravity/gemini-4-neon-high`, `antigravity/gemini-4-carbon-high`, `antigravity/gemini-4-hydrogen-high`, `antigravity/gemini-pro-orchestrator-neon`, `antigravity/claude-opus-5-5-high`, `antigravity/claude-sonnet-5-5-high`, etc.) in OMP's `/model` picker, `--model`, and `config.yml` `modelRoles`.
+   - Exposes base Antigravity models with OMP's native reasoning/effort switch (`--thinking`, `:low`/`:medium`/`:high`/`:xhigh`, and OMP's TUI thinking toggle) mapped directly to `agy --effort`:
+     - `antigravity/gemini-4-neon` (`low`, `medium`, `high`, `xhigh`)
+     - `antigravity/gemini-4-carbon` (`low`, `medium`, `high`)
+     - `antigravity/gemini-4-hydrogen` (`low`, `medium`, `high`, `xhigh`)
+     - `antigravity/claude-opus-5-5` (`low`, `medium`, `high`)
+     - `antigravity/claude-sonnet-5-5` (`low`, `medium`, `high`)
+     - `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator`, `antigravity/gemini-pro-orchestrator-argon` (fixed orchestrator models; no `--effort`)
    - Streams Antigravity's native tool activity into OMP's `thinking` display (`[agy: <tool>] ...`) and streams final response text live into the transcript.
    - Persists `conversationId` in OMP session history (`providerPayload.type = "antigravityHeadless"`) so follow-up turns and `omp -c` / `-r` resume the native Antigravity conversation via `--conversation` with warm prompt caching.
    - Note: Because Antigravity executes its own harness rather than proxying OMP's loop, turns running on `antigravity/*` use Antigravity's native tools/rules/skills/MCPs rather than OMP-only built-in tools.
@@ -58,15 +64,18 @@ Set `OMP_HOME` or `GEMINI_HOME` to override default `~/.omp` / `~/.gemini` paths
 ## Usage
 
 ```bash
-# Use Antigravity directly as an OMP model/provider
-omp --model antigravity/gemini-4-neon-high
+# Use Antigravity directly as an OMP model/provider with OMP's native thinking switch
+omp --model antigravity/gemini-4-neon --thinking xhigh
+omp --model antigravity/gemini-4-carbon --thinking low
 
 # Or continue a saved OMP session (automatically resumes native agy --conversation)
-omp -c --model antigravity/gemini-4-neon-high
+omp -c --model antigravity/gemini-4-neon --thinking high
 
 # Run unit tests
 bun test antigravity-subagent.test.ts
 ```
+
+> Note: On the CLI, pass `--thinking <level>` rather than a `:level` suffix on `--model` for extension-registered providers (OMP parses `:level` on `--model` before extension providers load; `:level` selectors such as `antigravity/gemini-4-neon:xhigh` work in `config.yml` `modelRoles` and inside `/model`).
 
 ## Binary resolution
 
