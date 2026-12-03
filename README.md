@@ -29,8 +29,9 @@ This extension runs the unmodified `agy` binary with Antigravity's own authentic
      - `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator`, `antigravity/gemini-pro-orchestrator-argon` (fixed orchestrator models; no `thought_level`)
    - Streams native thinking (`agent_thought_chunk`) and deduplicated native tool activity (`[agy: <tool>] ...`) into OMP's `thinking` display, streams response text live, reports single-step context occupancy from ACP `usage_update.used`, supports graceful `session/cancel`, and bridges interactive `session/request_permission` prompts through OMP's `ctx.ui.select` when a TUI is active.
    - Persists `conversationId` in OMP session history (`providerPayload.type = "antigravityHeadless"`) so follow-up turns and `omp -c` / `-r` resume the native Antigravity session across processes via `session/resume` (and self-heal via a bounded plain-text handoff if the prior Antigravity conversation was deleted on disk).
+   - Attaches the built-in additive `omp-delegate` stdio MCP server (`omp-delegate-mcp.ts`) on primary `"main"` ACP sessions (never on `"side"` turns), exposing `delegate_task` and `list_omp_agents` to Antigravity without touching or replacing Antigravity's native tools. Delegated calls route live through the active OMP profile's `config.yml` (`modelRoles`, `task.agentModelOverrides`, `retry.fallbackChains`, `task.maxConcurrency`, `task.maxRecursionDepth`) and `agents/*.md` definitions (supporting parallel calls and OMP's `orchestrate` keyword workflow).
    - Supports instant rollback to single-shot `agy -p` stream-json mode via `OMP_AGY_TRANSPORT=print` with bidirectional `conversationId` resumption.
-   - Note: Because Antigravity executes its own harness rather than proxying OMP's loop, turns running on `antigravity/*` use Antigravity's native tools/rules/skills/MCPs (plus any additive MCP servers configured via `OMP_AGY_MCP_SERVERS_JSON` or `~/.gemini/config/mcp_config.json`).
+   - Note: Because Antigravity executes its own harness rather than proxying OMP's loop, turns running on `antigravity/*` use Antigravity's native tools/rules/skills/MCPs plus the additive `omp-delegate` MCP server (and any extra servers in `OMP_AGY_MCP_SERVERS_JSON` or `~/.gemini/config/mcp_config.json`).
    - Known ACP difference: `agy acp` does not accept `--disable-slash-commands` (print-mode only). OMP intercepts OMP slash commands before invoking the provider; if you need literal `--disable-slash-commands` behavior for raw prompts starting with a native `agy` slash command (such as `/plan` or `/goal`), set `OMP_AGY_TRANSPORT=print`.
 2. **Tool `antigravity`**:
    - Runs single-shot unmodified `agy -p --output-format=stream-json` so sessions running any other model in OMP can delegate self-contained tasks to Antigravity as a subagent.
@@ -45,7 +46,9 @@ This extension runs the unmodified `agy` binary with Antigravity's own authentic
 
 - `OMP_AGY_TRANSPORT`: `"acp"` (default) or `"print"` (instant rollback to single-shot `agy -p --output-format=stream-json`, preserving `conversationId` resumption).
 - `OMP_AGY_ACP_PERMISSIONS`: set to `"auto-approve"` to pass `--dangerously-skip-permissions` even in interactive OMP TUI sessions. In headless `omp -p` (where `ctx.hasUI === false`), auto-approve is enabled automatically for parity with `agy -p`. Read-only `toolChoice === "none"` side turns always stay non-yolo in `mode: "plan"` with fail-closed `cancelled` permission responses.
-- `OMP_AGY_MCP_SERVERS_JSON`: optional JSON array of additive ACP `mcpServers` entries attached to primary `"main"` sessions only (never attached to ephemeral `"side"` sessions, never replacing native `agy` tools, and stripped from child process environments):
+- `OMP_AGY_DELEGATE_MCP`: built-in `omp-delegate` MCP server toggle on primary `"main"` ACP sessions (enabled by default; set to `"0"`/`"false"`/`"off"` to disable). An explicit entry named `"omp-delegate"` in `OMP_AGY_MCP_SERVERS_JSON` overrides the built-in entry.
+- `OMP_AGY_DELEGATE_BUN`: optional explicit path to the `bun` executable used to launch `omp-delegate-mcp.ts` (otherwise auto-discovered on `PATH` / `~/.bun/bin/bun`).
+- `OMP_AGY_MCP_SERVERS_JSON`: optional JSON array of extra additive ACP `mcpServers` entries attached to primary `"main"` sessions only (never attached to ephemeral `"side"` sessions, never replacing native `agy` tools, and stripped from child process environments):
   - Stdio server: `{"name":"omp-delegate","command":"/path/to/server","args":["--stdio"],"env":[{"name":"KEY","value":"VAL"}]}`
   - Remote HTTP/SSE server: `{"type":"http","name":"docs","url":"https://example.com/mcp","headers":[{"name":"Authorization","value":"Bearer ..."}]}`
 
@@ -67,7 +70,7 @@ cd omp-antigravity
 
 1. Restores any previously shadowed `agy.real` binaries under `~/.omp` back to unmodified `agy`.
 2. Removes extracted `antigravity-cli` OAuth rows from OMP's `agent.db` and removes OMP's staged `antigravity-oauth-token` and `bridge.md` files (never touching `~/.gemini/`).
-3. Symlinks `antigravity-subagent.ts` (and never `agy-acp.ts`, which OMP resolves via symlink realpath relative to the repository) into `~/.omp/agent/extensions/` and every existing `~/.omp/profiles/*/agent/extensions/` directory.
+3. Symlinks `antigravity-subagent.ts` (and never `agy-acp.ts` or `omp-delegate-mcp.ts`, which OMP resolves via symlink realpath relative to the repository) into `~/.omp/agent/extensions/` and every existing `~/.omp/profiles/*/agent/extensions/` directory.
 4. Runs post-install checks and `bun test`.
 
 Set `OMP_HOME` or `GEMINI_HOME` to override default `~/.omp` / `~/.gemini` paths.

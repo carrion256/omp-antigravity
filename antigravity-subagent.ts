@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   AgyAcpConnectionError,
@@ -28,6 +29,7 @@ import {
   AgyAcpSessionNotFoundError,
   isAbortError,
   parseExtraMcpServersEnv,
+  type AgyAcpMcpServerConfig,
   type AgyAcpPermissionDecision,
   type AgyAcpPermissionRequest,
   type AgyAcpPoolRole,
@@ -209,6 +211,14 @@ function summarizeToolParameters(raw: unknown): string | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
+  const agentName = asNonEmptyString(raw.agent);
+  if (agentName) {
+    const detail = asNonEmptyString(raw.description) ?? asNonEmptyString(raw.prompt);
+    const combined = detail
+      ? `${agentName}: ${detail.replace(/\s+/g, " ").trim()}`
+      : agentName;
+    return combined.length > 100 ? `${combined.slice(0, 97)}...` : combined;
+  }
   for (const key of [
     "CommandLine",
     "Path",
@@ -221,6 +231,7 @@ function summarizeToolParameters(raw: unknown): string | undefined {
     "Url",
     "url",
     "Prompt",
+    "prompt",
     "Role",
     "ToolName",
   ]) {
@@ -363,6 +374,8 @@ const STRIPPED_AGY_ENV_KEYS: ReadonlySet<string> = new Set([
   "OMP_AGY_MCP_SERVERS_JSON",
   "OMP_AGY_TRANSPORT",
   "OMP_AGY_ACP_PERMISSIONS",
+  "OMP_AGY_DELEGATE_MCP",
+  "OMP_AGY_DELEGATE_BUN",
 ]);
 
 export function buildAgyEnv(
@@ -2033,6 +2046,153 @@ export function resolveAcpExecutionPolicy(params: {
   };
 }
 
+const DEFAULT_OMP_DELEGATE_MAX_DEPTH = 2;
+const DISABLED_FLAG_VALUES: ReadonlySet<string> = new Set(["0", "false", "off", "no"]);
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) {
+      return false;
+    }
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves an executable `bun` binary for running the built-in `omp-delegate-mcp.ts`
+ * stdio server. Never assumes `process.execPath` is `bun` (inside compiled `omp`,
+ * `process.execPath` points to `omp`).
+ */
+export function resolveBunBinary(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): string | undefined {
+  const explicit = asNonEmptyString(env.OMP_AGY_DELEGATE_BUN);
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    return isExecutableFile(resolved) ? resolved : undefined;
+  }
+
+  const pathDirs = (env.PATH ?? "")
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir.length > 0);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, "bun");
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  const homeFallback = path.join(os.homedir(), ".bun", "bin", "bun");
+  if (isExecutableFile(homeFallback)) {
+    return homeFallback;
+  }
+
+  const execBase = path.basename(process.execPath).toLowerCase();
+  if ((execBase === "bun" || execBase === "bun.exe") && isExecutableFile(process.execPath)) {
+    return process.execPath;
+  }
+
+  return undefined;
+}
+
+/**
+ * Builds the built-in additive `omp-delegate` stdio MCP server config for primary ACP
+ * sessions, passing the active OMP profile/workspace context. Returns `undefined` when
+ * disabled (`OMP_AGY_DELEGATE_MCP=0`), past recursion depth, or when `bun`/`omp-delegate-mcp.ts`
+ * is unavailable.
+ */
+export function resolveBuiltinOmpDelegateMcpServer(params: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly sessionCwd: string;
+  readonly scriptPath?: string;
+  readonly bunBinary?: string;
+}): AgyAcpMcpServerConfig | undefined {
+  const env = params.env ?? process.env;
+  const toggle = env.OMP_AGY_DELEGATE_MCP?.trim().toLowerCase();
+  if (toggle && DISABLED_FLAG_VALUES.has(toggle)) {
+    return undefined;
+  }
+
+  const rawDepth = env.OMP_DELEGATE_DEPTH?.trim();
+  const depth = rawDepth ? Number.parseInt(rawDepth, 10) : 0;
+  if (Number.isFinite(depth) && depth >= DEFAULT_OMP_DELEGATE_MAX_DEPTH) {
+    return undefined;
+  }
+
+  const scriptPath =
+    params.scriptPath ??
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "omp-delegate-mcp.ts");
+  if (!fs.existsSync(scriptPath)) {
+    return undefined;
+  }
+
+  const bunBinary = params.bunBinary ?? resolveBunBinary(env);
+  if (!bunBinary) {
+    return undefined;
+  }
+
+  const envMap = new Map<string, string>();
+  envMap.set("OMP_DELEGATE_CWD", path.resolve(params.sessionCwd));
+  if (Number.isFinite(depth) && depth > 0) {
+    envMap.set("OMP_DELEGATE_DEPTH", String(depth));
+  }
+  for (const key of ["OMP_HOME", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR", "OMP_BIN"]) {
+    const val = asNonEmptyString(env[key]);
+    if (val) {
+      envMap.set(key, val);
+    }
+  }
+  if (!envMap.has("OMP_BIN")) {
+    const execBase = path.basename(process.execPath).toLowerCase();
+    if (execBase === "omp" && isExecutableFile(process.execPath)) {
+      envMap.set("OMP_BIN", process.execPath);
+    }
+  }
+
+  const sortedEnv = Array.from(envMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, value]) => ({ name, value }));
+
+  return {
+    name: "omp-delegate",
+    command: bunBinary,
+    args: [scriptPath],
+    env: sortedEnv,
+  };
+}
+
+/**
+ * Resolves the complete ordered list of additive ACP `mcpServers` for a session:
+ *   - Side turns ALWAYS receive `[]`.
+ *   - Main turns auto-attach built-in `omp-delegate` (unless disabled or overridden by an
+ *     explicit `"omp-delegate"` entry in `OMP_AGY_MCP_SERVERS_JSON`), followed by any extra
+ *     user-configured servers from `OMP_AGY_MCP_SERVERS_JSON`.
+ */
+export function resolveAcpMcpServers(params: {
+  readonly attachMcpServers: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly sessionCwd: string;
+}): AgyAcpMcpServerConfig[] {
+  if (!params.attachMcpServers) {
+    return [];
+  }
+  const extraServers = parseExtraMcpServersEnv(params.env);
+  const hasExplicitDelegate = extraServers.some((server) => server.name === "omp-delegate");
+  if (hasExplicitDelegate) {
+    return extraServers;
+  }
+  const builtIn = resolveBuiltinOmpDelegateMcpServer({
+    env: params.env,
+    sessionCwd: params.sessionCwd,
+  });
+  return builtIn ? [builtIn, ...extraServers] : extraServers;
+}
+
 /**
  * FIFO serial queue whose queued waiters unwind immediately when their AbortSignal fires,
  * preventing an aborted turn from stalling behind an earlier turn's modal UI prompt.
@@ -2554,7 +2714,11 @@ export function streamAntigravityProvider(
     }
 
     // Compliant `agy acp --stdio` transport path.
-    const mcpServers = policy.attachMcpServers ? parseExtraMcpServersEnv(rawEnv) : [];
+    const mcpServers = resolveAcpMcpServers({
+      attachMcpServers: policy.attachMcpServers,
+      env: rawEnv,
+      sessionCwd: validated.cwd,
+    });
     const binary = options?.binary ?? resolveAgyBinary({ env: options?.env });
     const cleanedEnv = buildAgyEnv(options?.env);
 
