@@ -10,13 +10,16 @@ import antigravitySubagentExtension, {
   AgyStreamAccumulator,
   DEFAULT_TIMEOUT_SECONDS,
   MAX_PROMPT_ARG_BYTES,
+  MAX_PROMPT_STDIN_BYTES,
   MAX_TIMEOUT_SECONDS,
   buildAgyArgs,
   buildAgyEnv,
   extractProviderPrompt,
   formatProgressText,
   formatToolResult,
+  isSideRequestOptions,
   isUnmodifiedExecutable,
+  parseAgyErrorStatus,
   parseAgyStreamLine,
   parseSlashCommandArgs,
   resolveAgyBinary,
@@ -184,7 +187,7 @@ describe("validateInvocationParams & buildAgyArgs", () => {
     ).toThrow(/Invalid mode/i);
     expect(() =>
       validateInvocationParams(
-        { prompt: "a".repeat(MAX_PROMPT_ARG_BYTES + 10) },
+        { prompt: "a".repeat(MAX_PROMPT_STDIN_BYTES + 10) },
         tmpRoot
       )
     ).toThrow(/safety cap/i);
@@ -200,6 +203,21 @@ describe("validateInvocationParams & buildAgyArgs", () => {
     expect(() =>
       validateInvocationParams({ prompt: "hi", timeout_seconds: Number.NaN }, tmpRoot)
     ).toThrow(/timeout_seconds/i);
+  });
+
+  test("switches prompts larger than MAX_PROMPT_ARG_BYTES to --input-format=stream-json over stdin", () => {
+    const small = validateInvocationParams({ prompt: "hello" }, tmpRoot);
+    expect(small.useStreamInput).toBe(false);
+    expect(buildAgyArgs(small)).toContain("--print=hello");
+    expect(buildAgyArgs(small)).not.toContain("--input-format=stream-json");
+
+    const largePrompt = "x".repeat(MAX_PROMPT_ARG_BYTES + 2048);
+    const large = validateInvocationParams({ prompt: largePrompt }, tmpRoot);
+    expect(large.useStreamInput).toBe(true);
+    const largeArgs = buildAgyArgs(large);
+    expect(largeArgs).toContain("--input-format=stream-json");
+    expect(largeArgs).toContain("--output-format=stream-json");
+    expect(largeArgs.some((a) => a.startsWith("--print="))).toBe(false);
   });
 
   test("defaults to unlimited timeout (omitting --print-timeout) and accepts explicit 0 or positive values", () => {
@@ -470,6 +488,47 @@ exit 3
     expect(summary.error).toContain("print timeout after 1m0s");
     expect(summary.error).toContain("task-1");
   });
+
+  test("delivers oversized prompts (>120 KiB) via stdin NDJSON stream-json protocol", async () => {
+    const stdinDump = path.join(tmpRoot, "stdin-prompt.jsonl");
+    const argvDump = path.join(tmpRoot, "stdin-argv.txt");
+    const stub = path.join(tmpRoot, "fake-agy-stdin.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "${argvDump}"
+cat > "${stdinDump}"
+printf '{"event":"init","conversation_id":"55555555-5555-4555-8555-555555555555","init":{"model":"gemini-4-neon","cwd":"%s","tools":[],"permission_mode":"auto"}}\\n' "$PWD"
+printf '{"event":"step_update","step_update":{"conversation_id":"55555555-5555-4555-8555-555555555555","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Compacted.","usage":{"input_tokens":50000,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":50010}}}\\n'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"55555555-5555-4555-8555-555555555555","status":"SUCCESS","response":"Compacted.","duration_seconds":1.0,"num_turns":1,"usage":{"input_tokens":50000,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":50010}}}'
+`
+    );
+
+    const hugePrompt = `START_${"Z".repeat(MAX_PROMPT_ARG_BYTES + 4096)}_END`;
+    const params = validateInvocationParams({ prompt: hugePrompt }, tmpRoot);
+    const summary = await runAgySubagent(params, { binary: stub });
+
+    expect(summary.ok).toBe(true);
+    expect(summary.response).toBe("Compacted.");
+    const argvText = fs.readFileSync(argvDump, "utf8");
+    expect(argvText).toContain("--input-format=stream-json");
+    expect(argvText).not.toContain("--print=");
+    const received = JSON.parse(fs.readFileSync(stdinDump, "utf8").trim());
+    expect(received).toEqual({
+      event: "user",
+      message: { role: "user", content: hugePrompt },
+    });
+  });
+
+  test("parses AGY_ERROR HTTP/canonical status from stderr", () => {
+    expect(
+      parseAgyErrorStatus('AGY_ERROR: {"http_status":429,"status":"RESOURCE_EXHAUSTED","retryable":true}\n')
+    ).toBe(429);
+    expect(parseAgyErrorStatus('AGY_ERROR: {"code":503,"short_error":"unavailable"}\n')).toBe(503);
+    expect(parseAgyErrorStatus('AGY_ERROR: {"status":"UNAUTHENTICATED"}\n')).toBe(401);
+    expect(parseAgyErrorStatus("plain stderr without structured error\n")).toBeUndefined();
+    expect(parseAgyErrorStatus("AGY_ERROR: {not-valid-json\n")).toBeUndefined();
+  });
 });
 
 describe("extractProviderPrompt, resolveProviderEffort & streamAntigravityProvider", () => {
@@ -504,6 +563,17 @@ describe("extractProviderPrompt, resolveProviderEffort & streamAntigravityProvid
 
     // Orchestrators do not support --effort and must omit it.
     expect(resolveProviderEffort(makeModel(orch), "high")).toBeUndefined();
+
+    // Side-request effort overrides clamp to the model's lowest supported effort.
+    expect(resolveProviderEffort(makeModel(neon), "xhigh", { minimizeEffort: true })).toBe("low");
+    expect(resolveProviderEffort(makeModel(carbon), "high", { disableReasoning: true })).toBe("low");
+    expect(resolveProviderEffort(makeModel(orch), "high", { minimizeEffort: true })).toBeUndefined();
+
+    // Side-request option classification matches OMP's runEphemeralTurn & handoff flags.
+    expect(isSideRequestOptions({ sessionId: "abc:side:1" })).toBe(true);
+    expect(isSideRequestOptions({ parentSessionId: "abc" })).toBe(true);
+    expect(isSideRequestOptions({ initiatorOverride: "agent" })).toBe(true);
+    expect(isSideRequestOptions({ sessionId: "abc" })).toBe(false);
   });
 
   test("strips system-reminder/custom messages and resumes native agy conversationId", () => {
@@ -530,6 +600,90 @@ describe("extractProviderPrompt, resolveProviderEffort & streamAntigravityProvid
       { role: "user", content: "Second turn" },
     ]);
     expect(resumed).toEqual({ prompt: "Second turn", conversationId: convId });
+
+    // Developer continuation turns (e.g. unexpected-stop-retry) resume without throwing.
+    const devContinuation = extractProviderPrompt([
+      { role: "user", content: "Deploy main" },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Starting..." }],
+        stopReason: "stop",
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+      { role: "developer", content: "Continue and finish the deployment." },
+    ]);
+    expect(devContinuation).toEqual({
+      prompt: "Continue and finish the deployment.",
+      conversationId: convId,
+    });
+
+    // Post-error retry skips failed assistant turn as turn boundary while keeping conversationId.
+    const postErrorRetry = extractProviderPrompt([
+      { role: "user", content: "First turn" },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Done" }],
+        stopReason: "stop",
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+      { role: "user", content: "Run tests" },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Partial" }],
+        stopReason: "error",
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+    ]);
+    expect(postErrorRetry).toEqual({ prompt: "Run tests", conversationId: convId });
+
+    // First-turn retry after error preserves created conversationId without re-inlining handoff.
+    const firstTurnRetry = extractProviderPrompt([
+      { role: "user", content: "Earlier Claude turn" },
+      { role: "assistant", content: [{ type: "text", text: "Earlier Claude reply" }] },
+      { role: "user", content: "Take over now" },
+      {
+        role: "assistant",
+        content: [],
+        stopReason: "aborted",
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+    ]);
+    expect(firstTurnRetry).toEqual({ prompt: "Take over now", conversationId: convId });
+
+    // Switching agy -> another model -> agy includes the other model's intermediate replies.
+    const sandwich = extractProviderPrompt([
+      { role: "user", content: "Start in agy" },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Agy reply" }],
+        stopReason: "stop",
+        providerPayload: { type: "antigravityHeadless", conversationId: convId },
+      },
+      { role: "user", content: "Ask Claude" },
+      { role: "assistant", content: [{ type: "text", text: "Claude found bug in foo.ts" }] },
+      { role: "user", content: "Back to agy: fix it" },
+    ]);
+    expect(sandwich.conversationId).toBe(convId);
+    expect(sandwich.prompt).toContain("Claude found bug in foo.ts");
+    expect(sandwich.prompt).toContain("Back to agy: fix it");
+
+    // Isolated side requests (recap / composer-prediction) never resume the live conversationId.
+    const isolated = extractProviderPrompt(
+      [
+        { role: "user", content: "Deploy main" },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Deployed commit abc123." }],
+          stopReason: "stop",
+          providerPayload: { type: "antigravityHeadless", conversationId: convId },
+        },
+        { role: "user", content: "<recap>Summarize current goal.</recap>" },
+      ],
+      { isolateConversation: true }
+    );
+    expect(isolated.conversationId).toBeUndefined();
+    expect(isolated.prompt).toContain("Deployed commit abc123.");
+    expect(isolated.prompt).toContain("<recap>Summarize current goal.</recap>");
 
     const handoff = extractProviderPrompt([
       { role: "user", content: "Earlier question" },
@@ -598,6 +752,10 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
     expect(finalMsg.usage.output).toBe(10);
     expect(finalMsg.usage.cacheRead).toBe(800);
     expect(finalMsg.usage.reasoningTokens).toBe(5);
+    expect(finalMsg.usage.cost.total).toBe(0);
+    expect(finalMsg.usage.contextTokens).toBe(1810);
+    expect(typeof finalMsg.duration).toBe("number");
+    expect(typeof finalMsg.ttft).toBe("number");
 
     const passedArgv = fs.readFileSync(argvDump, "utf8");
     expect(passedArgv).toContain("--print=Say hello");
@@ -610,13 +768,209 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
     expect(passedArgv).not.toContain("bridge");
   });
 
-  test("emits error terminal event when agy fails", async () => {
+  test("reports per-turn usage and final-step contextTokens (not multi-turn cumulative result.usage)", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-multistep-usage.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '{"event":"init","conversation_id":"66666666-6666-4666-8666-666666666666","init":{"model":"gemini-4-neon","cwd":"%s","tools":["run_command"],"permission_mode":"auto"}}\\n' "$PWD"
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":10,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"just test"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":10,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"just test"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":10,"state":"DONE","step_type":"tool","tool_name":"run_command","usage":{"input_tokens":5000,"output_tokens":100,"thinking_tokens":20,"cache_read_tokens":140000,"total_tokens":5100}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":11,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"just test"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":12,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"just test"}}}}\\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"66666666-6666-4666-8666-666666666666","step_index":13,"state":"DONE","step_type":"agent_response","text_delta":"All tests green.","usage":{"input_tokens":2500,"output_tokens":50,"thinking_tokens":10,"cache_read_tokens":160000,"total_tokens":2550}}}\\n'
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"66666666-6666-4666-8666-666666666666","status":"SUCCESS","response":"All tests green.","duration_seconds":420.0,"num_turns":5,"usage":{"input_tokens":450000,"output_tokens":35000,"thinking_tokens":17000,"cache_read_tokens":8800000,"total_tokens":485000}}}'
+`
+    );
+
+    const stream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      {
+        messages: [
+          { role: "user", content: "earlier" },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "done" }],
+            stopReason: "stop",
+            providerPayload: {
+              type: "antigravityHeadless",
+              conversationId: "66666666-6666-4666-8666-666666666666",
+            },
+          },
+          { role: "user", content: "run tests again" },
+        ],
+      },
+      { cwd: tmpRoot, binary: stub }
+    );
+
+    for await (const _ev of stream) {
+      // drain
+    }
+    const finalMsg = await stream.result();
+
+    // Per-turn usage sums only steps 10 + 13 (NOT the 8.8M conversation-cumulative result.usage).
+    expect(finalMsg.usage.input).toBe(7500);
+    expect(finalMsg.usage.output).toBe(150);
+    expect(finalMsg.usage.cacheRead).toBe(300000);
+    expect(finalMsg.usage.reasoningTokens).toBe(30);
+    expect(finalMsg.usage.totalTokens).toBe(307650);
+    // contextTokens reflects ONLY the final step's window occupancy (2500 + 160000 + 50), not 8.8M!
+    expect(finalMsg.usage.contextTokens).toBe(162550);
+    expect(finalMsg.usage.cost.total).toBe(0);
+
+    // Duplicate ACTIVE update on step 10 is deduplicated; consecutive repeats get (×2)/(×3).
+    expect(finalMsg.content).toEqual([
+      {
+        type: "thinking",
+        thinking:
+          "[agy: run_command] just test\n[agy: run_command] just test (×2)\n[agy: run_command] just test (×3)\n",
+      },
+      { type: "text", text: "All tests green." },
+    ]);
+
+    // Resumed failed turn with zero completed step_update usage must NOT leak prior turns' 8.8M cumulative usage.
+    const failZeroStepStub = path.join(tmpRoot, "fake-agy-resumed-fail.sh");
+    makeExecutable(
+      failZeroStepStub,
+      `#!/usr/bin/env bash
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"66666666-6666-4666-8666-666666666666","status":"ERROR","response":"","error":"upstream error","duration_seconds":2,"num_turns":5,"usage":{"input_tokens":450000,"output_tokens":35000,"thinking_tokens":17000,"cache_read_tokens":8800000,"total_tokens":485000}}}'
+exit 3
+`
+    );
+    const failStream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      {
+        messages: [
+          { role: "user", content: "earlier" },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "done" }],
+            stopReason: "stop",
+            providerPayload: {
+              type: "antigravityHeadless",
+              conversationId: "66666666-6666-4666-8666-666666666666",
+            },
+          },
+          { role: "user", content: "retry" },
+        ],
+      },
+      { cwd: tmpRoot, binary: failZeroStepStub }
+    );
+    for await (const _ev of failStream) {
+      // drain
+    }
+    const failMsg = await failStream.result();
+    expect(failMsg.stopReason).toBe("error");
+    expect(failMsg.usage.totalTokens).toBe(0);
+    expect(failMsg.usage.contextTokens).toBeUndefined();
+  });
+
+  test("isolates OMP side requests (no --conversation resume, low effort, plan mode when tools=none) and preserves providerPayload on init before abort", async () => {
+    const argvDump = path.join(tmpRoot, "side-argv.txt");
+    const stub = path.join(tmpRoot, "fake-agy-side.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "${argvDump}"
+printf '{"event":"init","conversation_id":"77777777-7777-4777-8777-777777777777","init":{"model":"gemini-4-neon","cwd":"%s","tools":[],"permission_mode":"plan"}}\\n' "$PWD"
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"77777777-7777-4777-8777-777777777777","status":"SUCCESS","response":"merge it","duration_seconds":0.5,"num_turns":1,"usage":{"input_tokens":500,"output_tokens":3,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":503}}}'
+`
+    );
+
+    const liveConvId = "11111111-1111-4111-8111-111111111111";
+    const sideStream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      {
+        messages: [
+          { role: "user", content: "Open PR" },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Opened PR #1011." }],
+            stopReason: "stop",
+            providerPayload: { type: "antigravityHeadless", conversationId: liveConvId },
+          },
+          { role: "user", content: "<composer-prediction>Predict next message</composer-prediction>" },
+        ],
+      },
+      {
+        cwd: tmpRoot,
+        reasoning: "xhigh",
+        minimizeEffort: true,
+        toolChoice: "none",
+        sessionId: "sess-1:side:4",
+        parentSessionId: "sess-1",
+        binary: stub,
+      }
+    );
+
+    for await (const _ev of sideStream) {
+      // drain
+    }
+    const sideMsg = await sideStream.result();
+    expect(sideMsg.stopReason).toBe("stop");
+    expect(sideMsg.providerPayload).toBeUndefined();
+
+    const sideArgv = fs.readFileSync(argvDump, "utf8");
+    expect(sideArgv).not.toContain("--conversation=");
+    expect(sideArgv).toContain("--effort=low");
+    expect(sideArgv).toContain("--mode=plan");
+
+    // Verify providerPayload is populated on init BEFORE an abort ends the turn.
+    const hangStub = path.join(tmpRoot, "fake-agy-init-abort.sh");
+    makeExecutable(
+      hangStub,
+      `#!/usr/bin/env bash
+printf '{"event":"init","conversation_id":"88888888-8888-4888-8888-888888888888","init":{"model":"gemini-4-neon","cwd":"%s","tools":[],"permission_mode":"auto"}}\\n' "$PWD"
+printf '{"event":"step_update","step_update":{"conversation_id":"88888888-8888-4888-8888-888888888888","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 30"}}}}\\n'
+sleep 30
+`
+    );
+
+    const ac = new AbortController();
+    const abortStream = streamAntigravityProvider(
+      {
+        id: "gemini-4-neon",
+        api: ANTIGRAVITY_PROVIDER_API,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+      },
+      { messages: [{ role: "user", content: "long command" }] },
+      { cwd: tmpRoot, signal: ac.signal, binary: hangStub }
+    );
+
+    let seenPayloadBeforeAbort: unknown;
+    for await (const ev of abortStream) {
+      if (ev.type === "thinking_delta") {
+        seenPayloadBeforeAbort = ev.partial.providerPayload;
+        ac.abort();
+      }
+    }
+    expect(seenPayloadBeforeAbort).toEqual({
+      type: "antigravityHeadless",
+      conversationId: "88888888-8888-4888-8888-888888888888",
+    });
+  });
+
+  test("emits error terminal event with parsed AGY_ERROR errorStatus when agy fails", async () => {
     const stub = path.join(tmpRoot, "fake-agy-provider-fail.sh");
     makeExecutable(
       stub,
       `#!/usr/bin/env bash
-printf '%s\\n' '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"auth expired","duration_seconds":0,"num_turns":0}}'
-exit 1
+echo 'AGY_ERROR: {"http_status":429,"status":"RESOURCE_EXHAUSTED","retryable":true}' >&2
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"rate limited","duration_seconds":0,"num_turns":0}}'
+exit 3
 `
     );
 
@@ -637,7 +991,9 @@ exit 1
     const finalMsg = await stream.result();
     expect(events.at(-1)).toBe("error");
     expect(finalMsg.stopReason).toBe("error");
-    expect(finalMsg.errorMessage).toContain("auth expired");
+    expect(finalMsg.errorMessage).toContain("rate limited");
+    expect(finalMsg.errorStatus).toBe(429);
+    expect(finalMsg.usage.cost.total).toBe(0);
   });
 });
 
@@ -686,12 +1042,14 @@ describe("antigravitySubagentExtension OMP wiring", () => {
     expect(prov.api).toBe(ANTIGRAVITY_PROVIDER_API);
     expect(prov.apiKey).toBe("native-agy-auth");
     expect(prov.oauth).toBeUndefined();
+    expect(prov.compat).toEqual({ officialEndpoint: true });
     expect(prov.models).toBe(ANTIGRAVITY_MODELS);
     expect(typeof prov.streamSimple).toBe("function");
 
     expect(tools.has("antigravity")).toBe(true);
     expect(tools.get("antigravity")?.defaultInactive).toBeUndefined();
     expect(commands.has("agy")).toBe(true);
+    expect(handlers.has("session_shutdown")).toBe(true);
 
     // Firing session_start must unregister the built-in non-compliant model proxy provider.
     for (const fn of handlers.get("session_start") ?? []) {
