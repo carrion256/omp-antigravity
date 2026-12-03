@@ -45,6 +45,7 @@ const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const DEFAULT_TIMEOUT_SECONDS = 0;
 export const MAX_TIMEOUT_SECONDS = 86400;
 export const MAX_PROMPT_ARG_BYTES = 120 * 1024;
+export const MAX_PROMPT_STDIN_BYTES = 8 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const PROGRESS_THROTTLE_MS = 250;
 const KILL_GRACE_MS = 3000;
@@ -61,6 +62,7 @@ export interface ValidatedAgyParams {
   readonly sandbox: boolean;
   readonly disableSlashCommands: boolean;
   readonly timeoutSeconds: number;
+  readonly useStreamInput: boolean;
 }
 
 export interface AgyUsage {
@@ -124,13 +126,16 @@ export interface AgyRunSummary {
   readonly cwd: string;
   readonly response: string;
   readonly error?: string;
+  readonly errorStatus?: number;
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly aborted: boolean;
   readonly durationSeconds: number;
+  readonly ttftMs?: number;
   readonly numTurns: number;
   readonly toolsUsed: readonly string[];
   readonly usage?: AgyUsage;
+  readonly contextTokens?: number;
   readonly stderrTail: string;
 }
 
@@ -371,12 +376,14 @@ export function validateInvocationParams(
   if (!prompt) {
     throw new Error("`prompt` must be a non-empty string.");
   }
-  const promptArgBytes = Buffer.byteLength(`--print=${prompt}`, "utf8");
-  if (promptArgBytes > MAX_PROMPT_ARG_BYTES) {
+  const promptBytes = Buffer.byteLength(prompt, "utf8");
+  if (promptBytes > MAX_PROMPT_STDIN_BYTES) {
     throw new Error(
-      `Prompt is ${promptArgBytes} bytes, exceeding the ${MAX_PROMPT_ARG_BYTES}-byte argv safety cap. Reference files by path in the prompt instead of inlining large documents.`
+      `Prompt is ${promptBytes} bytes, exceeding the ${MAX_PROMPT_STDIN_BYTES}-byte safety cap. Reference files by path in the prompt instead of inlining large documents.`
     );
   }
+  const promptArgBytes = Buffer.byteLength(`--print=${prompt}`, "utf8");
+  const useStreamInput = promptArgBytes > MAX_PROMPT_ARG_BYTES;
 
   const rawCwd = asNonEmptyString(raw.cwd);
   const cwd = rawCwd ? path.resolve(baseCwd, rawCwd) : path.resolve(baseCwd);
@@ -492,18 +499,20 @@ export function validateInvocationParams(
     sandbox,
     disableSlashCommands,
     timeoutSeconds,
+    useStreamInput,
   };
 }
 
 /**
  * Builds the exact argv for unmodified `agy` in headless stream-json print mode.
+ * Prompts larger than `MAX_PROMPT_ARG_BYTES` are delivered via `--input-format=stream-json`
+ * over stdin to avoid Linux's 128 KiB single-argument argv limit.
  * Never passes `--gemini-dir`, `--app-data-dir`, `--ide-mcp-port`, or `--agent=bridge`.
  */
 export function buildAgyArgs(params: ValidatedAgyParams): string[] {
-  const args: string[] = [
-    `--print=${params.prompt}`,
-    "--output-format=stream-json",
-  ];
+  const args: string[] = params.useStreamInput
+    ? ["--input-format=stream-json", "--output-format=stream-json"]
+    : [`--print=${params.prompt}`, "--output-format=stream-json"];
   if (params.timeoutSeconds > 0) {
     args.push(`--print-timeout=${params.timeoutSeconds}s`);
   }
@@ -619,6 +628,8 @@ export class AgyStreamAccumulator {
   activeToolSummary: string | undefined;
   readonly toolsUsed: string[] = [];
   readonly #completedToolSteps = new Set<number>();
+  readonly #usageByStep = new Map<number, AgyUsage>();
+  lastStepUsage: AgyUsage | undefined;
   readonly #textChunks: string[] = [];
   result: AgyResultEvent | undefined;
   rawLogs = "";
@@ -644,6 +655,20 @@ export class AgyStreamAccumulator {
       case "step_update": {
         if (event.conversationId && !this.conversationId) {
           this.conversationId = event.conversationId;
+        }
+        if (event.usage) {
+          const u = event.usage;
+          const hasTokens =
+            u.inputTokens > 0 ||
+            u.outputTokens > 0 ||
+            u.cacheReadTokens > 0 ||
+            u.thinkingTokens > 0;
+          if (hasTokens) {
+            if (event.stepIndex >= 0) {
+              this.#usageByStep.set(event.stepIndex, u);
+            }
+            this.lastStepUsage = u;
+          }
         }
         if (event.stepType === "tool") {
           const name = event.toolName ?? "tool";
@@ -687,6 +712,46 @@ export class AgyStreamAccumulator {
         return false;
       }
     }
+  }
+
+  /**
+   * Per-turn usage summed across unique `step_update` steps emitted during this run.
+   * Unlike `result.usage` (which `agy` accumulates across the entire conversation),
+   * this reflects only the tokens spent in the current invocation.
+   */
+  get turnUsage(): AgyUsage | undefined {
+    if (this.#usageByStep.size === 0) {
+      return undefined;
+    }
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let thinkingTokens = 0;
+    let cacheReadTokens = 0;
+    for (const step of this.#usageByStep.values()) {
+      inputTokens += step.inputTokens;
+      outputTokens += step.outputTokens;
+      thinkingTokens += step.thinkingTokens;
+      cacheReadTokens += step.cacheReadTokens;
+    }
+    return {
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      cacheReadTokens,
+      totalTokens: inputTokens + outputTokens + cacheReadTokens,
+    };
+  }
+
+  /**
+   * Context-window occupancy of the final LLM step in this run (single-request prompt + cache + output),
+   * rather than cumulative multi-step tokens summed across internal tool loops.
+   */
+  get contextTokens(): number | undefined {
+    const last = this.lastStepUsage;
+    if (!last) {
+      return undefined;
+    }
+    return last.inputTokens + last.cacheReadTokens + last.outputTokens;
   }
 
   get accumulatedText(): string {
@@ -871,6 +936,91 @@ export function parseSlashCommandArgs(
   return parsed;
 }
 
+const CANONICAL_STATUS_TO_HTTP: Readonly<Record<string, number>> = {
+  INVALID_ARGUMENT: 400,
+  FAILED_PRECONDITION: 400,
+  OUT_OF_RANGE: 400,
+  UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403,
+  NOT_FOUND: 404,
+  ABORTED: 409,
+  RESOURCE_EXHAUSTED: 429,
+  INTERNAL: 500,
+  UNAVAILABLE: 503,
+  DEADLINE_EXCEEDED: 504,
+};
+
+/**
+ * Extracts an HTTP status code from `agy`'s structured `AGY_ERROR: {...}` stderr line
+ * (when present) so OMP can classify rate limits and transient outages accurately.
+ */
+export function parseAgyErrorStatus(stderr: string): number | undefined {
+  let detected: number | undefined;
+  for (const rawLine of stderr.split(/\r?\n/)) {
+    const markerIdx = rawLine.indexOf("AGY_ERROR:");
+    if (markerIdx < 0) {
+      continue;
+    }
+    const jsonPart = rawLine.slice(markerIdx + "AGY_ERROR:".length).trim();
+    if (!jsonPart.startsWith("{")) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonPart);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) {
+      continue;
+    }
+    let lineStatus: number | undefined;
+    for (const key of ["http_status", "httpStatus", "status_code", "http_code", "code"]) {
+      const val = asFiniteNumber(parsed[key]);
+      if (val !== undefined && val >= 100 && val <= 599) {
+        lineStatus = Math.trunc(val);
+        break;
+      }
+    }
+    if (lineStatus === undefined) {
+      for (const key of ["status", "canonical_status", "error_code", "short_error"]) {
+        const str = asNonEmptyString(parsed[key])?.toUpperCase();
+        if (str && CANONICAL_STATUS_TO_HTTP[str] !== undefined) {
+          lineStatus = CANONICAL_STATUS_TO_HTTP[str];
+          break;
+        }
+      }
+    }
+    if (lineStatus !== undefined) {
+      detected = lineStatus;
+    }
+  }
+  return detected;
+}
+
+const activeAgyTerminators = new Set<() => void>();
+let processExitHookInstalled = false;
+
+export function terminateAllActiveAgyChildren(): void {
+  for (const stop of [...activeAgyTerminators]) {
+    try {
+      stop();
+    } catch {
+      // Ignore already-exited child processes during shutdown.
+    }
+  }
+}
+
+function ensureProcessExitCleanup(): void {
+  if (processExitHookInstalled) {
+    return;
+  }
+  processExitHookInstalled = true;
+  process.once("exit", () => {
+    terminateAllActiveAgyChildren();
+  });
+}
+
 /**
  * Spawns the unmodified `agy` CLI in headless stream-json mode and runs it to completion.
  */
@@ -912,8 +1062,19 @@ export async function runAgySubagent(
     cwd: params.cwd,
     env,
     detached: true,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [params.useStreamInput ? "pipe" : "ignore", "pipe", "pipe"],
   });
+
+  if (params.useStreamInput && child.stdin) {
+    const line = `${JSON.stringify({
+      event: "user",
+      message: { role: "user", content: params.prompt },
+    })}\n`;
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child exits before reading stdin.
+    });
+    child.stdin.end(line, "utf8");
+  }
 
   const acc = new AgyStreamAccumulator();
   if (params.conversationId) {
@@ -929,6 +1090,7 @@ export async function runAgySubagent(
   let spawnError: string | undefined;
   let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let lastProgressAt = 0;
+  let firstTokenAt: number | undefined;
 
   const killProcessTree = (sig: NodeJS.Signals) => {
     const pid = child.pid;
@@ -956,6 +1118,9 @@ export async function runAgySubagent(
       killGraceTimer.unref?.();
     }
   };
+
+  ensureProcessExitCleanup();
+  activeAgyTerminators.add(terminateChild);
 
   const onAbort = () => {
     aborted = true;
@@ -986,6 +1151,26 @@ export async function runAgySubagent(
     options.onProgress(acc.snapshot((now - startedAt) / 1000));
   };
 
+  const handleStreamEvent = (event: AgyStreamEvent, forceProgress = false) => {
+    if (
+      firstTokenAt === undefined &&
+      event.event === "step_update" &&
+      ((event.stepType === "agent_response" && Boolean(event.textDelta)) ||
+        (event.stepType === "tool" && event.state === "ACTIVE"))
+    ) {
+      firstTokenAt = performance.now();
+    }
+    options?.onEvent?.(event);
+    if (acc.ingest(event)) {
+      const isMajor =
+        forceProgress ||
+        event.event === "init" ||
+        event.event === "result" ||
+        (event.event === "step_update" && event.stepType === "tool");
+      emitProgress(isMajor);
+    }
+  };
+
   let stdoutBuffer = "";
   const stdoutDecoder = new TextDecoder();
   const stderrDecoder = new TextDecoder();
@@ -998,14 +1183,7 @@ export async function runAgySubagent(
       stdoutBuffer = stdoutBuffer.slice(nlIdx + 1);
       const event = parseAgyStreamLine(line);
       if (event) {
-        options?.onEvent?.(event);
-        if (acc.ingest(event)) {
-          const isMajor =
-            event.event === "init" ||
-            event.event === "result" ||
-            (event.event === "step_update" && event.stepType === "tool");
-          emitProgress(isMajor);
-        }
+        handleStreamEvent(event);
       }
       nlIdx = stdoutBuffer.indexOf("\n");
     }
@@ -1044,13 +1222,11 @@ export async function runAgySubagent(
     if (stdoutBuffer.trim().length > 0) {
       const event = parseAgyStreamLine(stdoutBuffer);
       if (event) {
-        options?.onEvent?.(event);
-        if (acc.ingest(event)) {
-          emitProgress(true);
-        }
+        handleStreamEvent(event, true);
       }
     }
   } finally {
+    activeAgyTerminators.delete(terminateChild);
     if (watchdogTimer !== undefined) {
       clearTimeout(watchdogTimer);
     }
@@ -1100,6 +1276,22 @@ export async function runAgySubagent(
     }
   }
 
+  // Prefer per-turn summed step_update usage over conversation-cumulative result.usage.
+  // When resuming an existing conversation with zero completed step_update usages, do not
+  // report stale multi-turn cumulative result.usage as this turn's usage or context size.
+  const turnUsage = acc.turnUsage;
+  const isResumedCumulativeFallback =
+    turnUsage === undefined &&
+    Boolean(params.conversationId) &&
+    result?.usage !== undefined &&
+    ((result.numTurns ?? 0) > 1 || !ok);
+  const usage = turnUsage ?? (isResumedCumulativeFallback ? undefined : result?.usage);
+  const contextTokens =
+    acc.contextTokens ??
+    (usage && !isResumedCumulativeFallback && (result?.numTurns ?? 1) <= 1
+      ? usage.inputTokens + usage.cacheReadTokens + usage.outputTokens
+      : undefined);
+
   return {
     ok,
     binary,
@@ -1108,13 +1300,16 @@ export async function runAgySubagent(
     cwd: acc.cwd || params.cwd,
     response,
     error,
+    errorStatus: ok ? undefined : parseAgyErrorStatus(stderrTail),
     exitCode,
     timedOut,
     aborted,
     durationSeconds: elapsedSeconds,
+    ttftMs: firstTokenAt !== undefined ? Math.max(0, Math.round(firstTokenAt - startedAt)) : undefined,
     numTurns: result?.numTurns ?? (ok ? 1 : 0),
     toolsUsed: [...acc.toolsUsed],
-    usage: result?.usage,
+    usage,
+    contextTokens,
     stderrTail,
   };
 }
@@ -1150,6 +1345,7 @@ export interface AntigravityProviderModelConfig {
 }
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
+const ZERO_USAGE_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } as const;
 const EFFORTS_4: readonly AgyEffort[] = ["low", "medium", "high", "xhigh"];
 const EFFORTS_3: readonly AgyEffort[] = ["low", "medium", "high"];
 
@@ -1207,17 +1403,26 @@ const EFFORT_RANK: Readonly<Record<string, number>> = {
 };
 
 /**
- * Maps OMP's `options.reasoning` level to a valid `agy --effort` value for `model`.
+ * Maps OMP's `options.reasoning` level (plus `minimizeEffort` / `disableReasoning`)
+ * to a valid `agy --effort` value for `model`.
  * Returns `undefined` for models that do not support `--effort` (e.g. orchestrators).
  */
 export function resolveProviderEffort(
   model: StreamProviderModel,
-  requestedReasoning: string | undefined
+  requestedReasoning: string | undefined,
+  options?: {
+    readonly minimizeEffort?: boolean;
+    readonly disableReasoning?: boolean;
+  }
 ): AgyEffort | undefined {
   const catalogModel = MODEL_CONFIG_BY_ID.get(model.id);
   const efforts = model.thinking?.efforts ?? catalogModel?.thinking?.efforts;
   if (!efforts || efforts.length === 0) {
     return undefined;
+  }
+
+  if (options?.minimizeEffort === true || options?.disableReasoning === true) {
+    return efforts[0];
   }
 
   const normalized = asNonEmptyString(requestedReasoning)?.toLowerCase();
@@ -1253,11 +1458,35 @@ export interface ProviderMessage {
   readonly role?: string;
   readonly content?: unknown;
   readonly providerPayload?: unknown;
+  readonly stopReason?: string;
 }
 
 export interface ExtractedProviderPrompt {
   readonly prompt: string;
   readonly conversationId?: string;
+}
+
+export interface ExtractProviderPromptOptions {
+  /**
+   * When true (OMP ephemeral/side requests such as recap, composer-prediction,
+   * compaction handoff, or completion probes), never resume the live session's
+   * native `agy` conversation ID so side requests cannot pollute or collide with
+   * the user's primary conversation.
+   */
+  readonly isolateConversation?: boolean;
+}
+
+/**
+ * Returns true when OMP invoked `streamSimple` for an ephemeral/side request
+ * (recap, composer-prediction, compaction handoff, completion probe, etc.)
+ * rather than the user's primary conversation turn.
+ */
+export function isSideRequestOptions(options?: StreamProviderOptions): boolean {
+  return Boolean(
+    options?.parentSessionId ||
+      options?.initiatorOverride === "agent" ||
+      (typeof options?.sessionId === "string" && options.sessionId.includes(":side:"))
+  );
 }
 
 function extractTextFromMessageContent(content: unknown): string {
@@ -1287,81 +1516,180 @@ function extractAgyConversationId(payload: unknown): string | undefined {
   return id && UUID_PATTERN.test(id) ? id : undefined;
 }
 
+function formatBoundedHandoffBlock(turns: readonly string[]): string {
+  const joined = turns.join("\n\n");
+  if (joined.length <= MAX_HANDOFF_CONTEXT_CHARS) {
+    return joined;
+  }
+  return `...\n${joined.slice(-MAX_HANDOFF_CONTEXT_CHARS)}`;
+}
+
 /**
  * Extracts only the user prompt (and native Antigravity `conversationId` if resuming)
  * from OMP's message array. Never includes OMP's systemPrompt, tool schemas, or
  * internal `<system-reminder>` / `custom` messages.
  */
 export function extractProviderPrompt(
-  messages: readonly ProviderMessage[]
+  messages: readonly ProviderMessage[],
+  options?: ExtractProviderPromptOptions
 ): ExtractedProviderPrompt {
-  let lastAgyIndex = -1;
-  let lastAgyConversationId: string | undefined;
+  const isolate = options?.isolateConversation === true;
 
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg?.role === "assistant") {
+  let lastCompletedAgyIndex = -1;
+  let resumeConversationId: string | undefined;
+
+  if (!isolate) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg?.role !== "assistant") {
+        continue;
+      }
       const convId = extractAgyConversationId(msg.providerPayload);
-      if (convId) {
-        lastAgyIndex = i;
-        lastAgyConversationId = convId;
+      if (!convId) {
+        continue;
+      }
+      if (!resumeConversationId) {
+        resumeConversationId = convId;
+      }
+      if (msg.stopReason !== "error" && msg.stopReason !== "aborted") {
+        lastCompletedAgyIndex = i;
         break;
       }
     }
   }
 
-  // Resuming an existing native Antigravity conversation: send only new user turn(s).
-  if (lastAgyIndex >= 0 && lastAgyConversationId) {
-    const newUserParts: string[] = [];
-    for (let i = lastAgyIndex + 1; i < messages.length; i += 1) {
-      const msg = messages[i];
-      if (msg?.role !== "user") {
-        continue;
+  // Resuming an existing completed native Antigravity conversation: send only delta turns.
+  if (lastCompletedAgyIndex >= 0 && resumeConversationId) {
+    const delta = messages.slice(lastCompletedAgyIndex + 1);
+    const hasForeignAssistant = delta.some(
+      (msg) =>
+        msg?.role === "assistant" &&
+        extractAgyConversationId(msg.providerPayload) === undefined &&
+        extractTextFromMessageContent(msg.content).length > 0
+    );
+
+    if (hasForeignAssistant) {
+      let lastUserEnd = delta.length - 1;
+      while (lastUserEnd >= 0 && delta[lastUserEnd]?.role !== "user") {
+        lastUserEnd -= 1;
       }
-      const text = extractTextFromMessageContent(msg.content);
-      if (text.length > 0) {
-        newUserParts.push(text);
+      if (lastUserEnd >= 0) {
+        let trailingUserStart = lastUserEnd;
+        while (trailingUserStart > 0 && delta[trailingUserStart - 1]?.role === "user") {
+          trailingUserStart -= 1;
+        }
+        const latestParts: string[] = [];
+        for (let i = trailingUserStart; i <= lastUserEnd; i += 1) {
+          const text = extractTextFromMessageContent(delta[i]?.content);
+          if (text.length > 0) {
+            latestParts.push(text);
+          }
+        }
+        const latestPrompt = latestParts.join("\n\n").trim();
+        const intermediateTurns: string[] = [];
+        for (let i = 0; i < trailingUserStart; i += 1) {
+          const msg = delta[i];
+          if (msg?.role !== "user" && msg?.role !== "assistant") {
+            continue;
+          }
+          if (
+            msg.role === "assistant" &&
+            extractAgyConversationId(msg.providerPayload) !== undefined
+          ) {
+            continue;
+          }
+          const text = extractTextFromMessageContent(msg.content);
+          if (text.length > 0) {
+            intermediateTurns.push(`${msg.role === "user" ? "User" : "Assistant"}: ${text}`);
+          }
+        }
+        if (latestPrompt.length > 0) {
+          if (intermediateTurns.length === 0) {
+            return { prompt: latestPrompt, conversationId: resumeConversationId };
+          }
+          const priorBlock = formatBoundedHandoffBlock(intermediateTurns);
+          return {
+            prompt: `Prior turns handled by another model since our last Antigravity turn:\n\n${priorBlock}\n\nCurrent request:\n${latestPrompt}`,
+            conversationId: resumeConversationId,
+          };
+        }
       }
     }
-    const prompt = newUserParts.join("\n\n").trim();
+
+    const newUserParts: string[] = [];
+    const developerParts: string[] = [];
+    for (const msg of delta) {
+      if (msg?.role === "user") {
+        const text = extractTextFromMessageContent(msg.content);
+        if (text.length > 0) {
+          newUserParts.push(text);
+        }
+      } else if (msg?.role === "developer") {
+        const text = extractTextFromMessageContent(msg.content);
+        if (text.length > 0) {
+          developerParts.push(text);
+        }
+      }
+    }
+    const prompt = (newUserParts.length > 0 ? newUserParts : developerParts)
+      .join("\n\n")
+      .trim();
     if (!prompt) {
       throw new Error(
         "Antigravity provider received no new user prompt to send for this turn."
       );
     }
-    return { prompt, conversationId: lastAgyConversationId };
+    return { prompt, conversationId: resumeConversationId };
   }
 
-  // Fresh native Antigravity conversation: extract trailing user message(s).
-  let lastUserEnd = messages.length - 1;
-  while (lastUserEnd >= 0 && messages[lastUserEnd]?.role !== "user") {
-    lastUserEnd -= 1;
+  // Fresh native Antigravity conversation (or isolated side turn, or retry after failed first turn):
+  // extract trailing user message(s), falling back to trailing developer continuation if none.
+  let targetRole: "user" | "developer" = "user";
+  let lastPromptEnd = messages.length - 1;
+  while (lastPromptEnd >= 0 && messages[lastPromptEnd]?.role !== "user") {
+    lastPromptEnd -= 1;
   }
-  if (lastUserEnd < 0) {
+  if (lastPromptEnd < 0) {
+    targetRole = "developer";
+    lastPromptEnd = messages.length - 1;
+    while (lastPromptEnd >= 0 && messages[lastPromptEnd]?.role !== "developer") {
+      lastPromptEnd -= 1;
+    }
+  }
+  if (lastPromptEnd < 0) {
     throw new Error("Antigravity provider received no user message.");
   }
 
-  let trailingUserStart = lastUserEnd;
-  while (trailingUserStart > 0 && messages[trailingUserStart - 1]?.role === "user") {
-    trailingUserStart -= 1;
+  let trailingPromptStart = lastPromptEnd;
+  while (
+    trailingPromptStart > 0 &&
+    messages[trailingPromptStart - 1]?.role === targetRole
+  ) {
+    trailingPromptStart -= 1;
   }
 
-  const latestUserParts: string[] = [];
-  for (let i = trailingUserStart; i <= lastUserEnd; i += 1) {
+  const latestPromptParts: string[] = [];
+  for (let i = trailingPromptStart; i <= lastPromptEnd; i += 1) {
     const text = extractTextFromMessageContent(messages[i]?.content);
     if (text.length > 0) {
-      latestUserParts.push(text);
+      latestPromptParts.push(text);
     }
   }
-  const latestPrompt = latestUserParts.join("\n\n").trim();
+  const latestPrompt = latestPromptParts.join("\n\n").trim();
   if (!latestPrompt) {
     throw new Error("Antigravity provider received an empty user prompt.");
   }
 
-  // If switching mid-session from another model, include a bounded plain-text handoff
-  // of earlier user/assistant messages so the user does not lose context.
+  // If retrying a failed/aborted first Antigravity turn that already created a conversation ID,
+  // resume that conversation with just the request rather than re-inlining prior handoff context.
+  if (resumeConversationId) {
+    return { prompt: latestPrompt, conversationId: resumeConversationId };
+  }
+
+  // If switching mid-session from another model (or running an isolated side request),
+  // include a bounded plain-text handoff of earlier user/assistant messages.
   const priorTurns: string[] = [];
-  for (let i = 0; i < trailingUserStart; i += 1) {
+  for (let i = 0; i < trailingPromptStart; i += 1) {
     const msg = messages[i];
     if (msg?.role !== "user" && msg?.role !== "assistant") {
       continue;
@@ -1376,10 +1704,7 @@ export function extractProviderPrompt(
     return { prompt: latestPrompt };
   }
 
-  let priorBlock = priorTurns.join("\n\n");
-  if (priorBlock.length > MAX_HANDOFF_CONTEXT_CHARS) {
-    priorBlock = `...\n${priorBlock.slice(-MAX_HANDOFF_CONTEXT_CHARS)}`;
-  }
+  const priorBlock = formatBoundedHandoffBlock(priorTurns);
   return {
     prompt: `Prior conversation context before handing off to Antigravity:\n\n${priorBlock}\n\nCurrent request:\n${latestPrompt}`,
   };
@@ -1409,6 +1734,7 @@ export interface ProviderAssistantMessage {
     cacheRead: number;
     cacheWrite: number;
     totalTokens: number;
+    contextTokens?: number;
     reasoningTokens?: number;
     cost: {
       input: number;
@@ -1420,7 +1746,10 @@ export interface ProviderAssistantMessage {
   };
   stopReason: "stop" | "length" | "aborted" | "error";
   timestamp: number;
+  duration?: number;
+  ttft?: number;
   errorMessage?: string;
+  errorStatus?: number;
   providerPayload?: {
     readonly type: typeof ANTIGRAVITY_PAYLOAD_TYPE;
     readonly conversationId: string;
@@ -1591,8 +1920,13 @@ export interface StreamProviderContext {
 export interface StreamProviderOptions {
   readonly cwd?: string;
   readonly reasoning?: string;
+  readonly minimizeEffort?: boolean;
+  readonly disableReasoning?: boolean;
+  readonly toolChoice?: unknown;
   readonly signal?: AbortSignal;
   readonly sessionId?: string;
+  readonly parentSessionId?: string;
+  readonly initiatorOverride?: string;
   readonly binary?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
@@ -1600,7 +1934,7 @@ export interface StreamProviderOptions {
 /**
  * Compliant OMP `streamSimple` provider implementation wrapping unmodified `agy`
  * as a third-party UI:
- *   - Runs unmodified `agy --print=... --output-format=stream-json` natively.
+ *   - Runs unmodified `agy` headless stream-json mode natively.
  *   - Never strips Antigravity tools, never uses `bridge.md` or `--ide-mcp-port`,
  *     never sends OMP's systemPrompt or tool definitions, and never emits toolCall
  *     turns back to OMP's external agent loop.
@@ -1613,6 +1947,7 @@ export function streamAntigravityProvider(
   options?: StreamProviderOptions
 ): AssistantEventStream {
   const stream = new AssistantEventStream();
+  const sideRequest = isSideRequestOptions(options);
   const output: ProviderAssistantMessage = {
     role: "assistant",
     content: [],
@@ -1625,7 +1960,7 @@ export function streamAntigravityProvider(
       cacheRead: 0,
       cacheWrite: 0,
       totalTokens: 0,
-      cost: { ...ZERO_COST },
+      cost: { ...ZERO_USAGE_COST },
     },
     stopReason: "stop",
     timestamp: Date.now(),
@@ -1634,6 +1969,9 @@ export function streamAntigravityProvider(
   let textIndex: number | undefined;
   let thinkingIndex: number | undefined;
   let streamedTextLength = 0;
+  const seenActiveToolSteps = new Set<number>();
+  let lastToolBaseLine: string | undefined;
+  let consecutiveToolRepeat = 0;
 
   const closeText = () => {
     if (textIndex === undefined) {
@@ -1712,26 +2050,56 @@ export function streamAntigravityProvider(
     }
   };
 
-  const failOutput = (reason: "aborted" | "error", message: string) => {
+  const failOutput = (
+    reason: "aborted" | "error",
+    message: string,
+    errorStatus?: number
+  ) => {
     closeText();
     closeThinking();
     output.stopReason = reason;
     output.errorMessage = message;
+    if (errorStatus !== undefined) {
+      output.errorStatus = errorStatus;
+    }
     stream.push({ type: "error", reason, error: output });
+  };
+
+  const setConversationPayload = (conversationId: string) => {
+    if (sideRequest || !conversationId || !UUID_PATTERN.test(conversationId)) {
+      return;
+    }
+    output.providerPayload = {
+      type: ANTIGRAVITY_PAYLOAD_TYPE,
+      conversationId,
+    };
   };
 
   stream.push({ type: "start", partial: output });
 
   (async () => {
-    const extracted = extractProviderPrompt(context.messages ?? []);
+    const extracted = extractProviderPrompt(context.messages ?? [], {
+      isolateConversation: sideRequest,
+    });
     const baseCwd = options?.cwd ?? process.cwd();
-    const effort = resolveProviderEffort(model, options?.reasoning);
+    const effort = resolveProviderEffort(model, options?.reasoning, {
+      minimizeEffort: options?.minimizeEffort,
+      disableReasoning: options?.disableReasoning,
+    });
+    const mode: AgyMode | undefined =
+      sideRequest && options?.toolChoice === "none" ? "plan" : undefined;
+
+    if (extracted.conversationId) {
+      setConversationPayload(extracted.conversationId);
+    }
+
     const validated = validateInvocationParams(
       {
         prompt: extracted.prompt,
         cwd: baseCwd,
         model: model.id,
         effort,
+        mode,
         conversation_id: extracted.conversationId,
         disable_slash_commands: true,
       },
@@ -1743,20 +2111,47 @@ export function streamAntigravityProvider(
       env: options?.env,
       signal: options?.signal,
       onEvent: (event) => {
+        if (event.event === "init") {
+          setConversationPayload(event.conversationId);
+          return;
+        }
         if (event.event !== "step_update") {
           return;
         }
+        if (!output.providerPayload && event.conversationId) {
+          setConversationPayload(event.conversationId);
+        }
         if (event.stepType === "tool" && event.state === "ACTIVE") {
+          if (event.stepIndex >= 0) {
+            if (seenActiveToolSteps.has(event.stepIndex)) {
+              return;
+            }
+            seenActiveToolSteps.add(event.stepIndex);
+          }
           const toolName = event.toolName ?? "tool";
-          const line = event.toolParamsSummary
-            ? `[agy: ${toolName}] ${event.toolParamsSummary}\n`
-            : `[agy: ${toolName}]\n`;
-          pushThinking(line);
+          const baseLine = event.toolParamsSummary
+            ? `[agy: ${toolName}] ${event.toolParamsSummary}`
+            : `[agy: ${toolName}]`;
+          let renderedLine: string;
+          if (baseLine === lastToolBaseLine) {
+            consecutiveToolRepeat += 1;
+            renderedLine = `${baseLine} (×${consecutiveToolRepeat})\n`;
+          } else {
+            lastToolBaseLine = baseLine;
+            consecutiveToolRepeat = 1;
+            renderedLine = `${baseLine}\n`;
+          }
+          pushThinking(renderedLine);
         } else if (event.stepType === "agent_response" && event.textDelta) {
           pushText(event.textDelta);
         }
       },
     });
+
+    output.duration = Math.max(0, Math.round(summary.durationSeconds * 1000));
+    if (summary.ttftMs !== undefined) {
+      output.ttft = summary.ttftMs;
+    }
 
     if (summary.usage) {
       output.usage.input = summary.usage.inputTokens;
@@ -1771,18 +2166,19 @@ export function streamAntigravityProvider(
         summary.usage.outputTokens +
         summary.usage.cacheReadTokens;
     }
+    if (summary.contextTokens !== undefined) {
+      output.usage.contextTokens = summary.contextTokens;
+    }
 
     if (summary.conversationId) {
-      output.providerPayload = {
-        type: ANTIGRAVITY_PAYLOAD_TYPE,
-        conversationId: summary.conversationId,
-      };
+      setConversationPayload(summary.conversationId);
     }
 
     if (!summary.ok) {
       failOutput(
         summary.aborted ? "aborted" : "error",
-        summary.error ?? "Antigravity CLI failed."
+        summary.error ?? "Antigravity CLI failed.",
+        summary.errorStatus
       );
       return;
     }
@@ -1849,6 +2245,7 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     api: ANTIGRAVITY_PROVIDER_API,
     baseUrl: "local://antigravity-cli",
     apiKey: "native-agy-auth",
+    compat: { officialEndpoint: true },
     models: ANTIGRAVITY_MODELS,
     streamSimple: streamAntigravityProvider,
   });
@@ -1861,6 +2258,11 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     } catch {
       // Ignore if already unregistered or running on a mirror registry.
     }
+  });
+
+  // Ensure detached `agy` child processes do not outlive an OMP session shutdown.
+  pi.on("session_shutdown", () => {
+    terminateAllActiveAgyChildren();
   });
 
   const parameters = T.Object({
