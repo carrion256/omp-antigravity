@@ -11,9 +11,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OMP_HOME="${OMP_HOME:-$HOME/.omp}"
 GEMINI_HOME="${GEMINI_HOME:-$HOME/.gemini}"
 EXT_SRC="$SCRIPT_DIR/antigravity-subagent.ts"
+ACP_SRC="$SCRIPT_DIR/agy-acp.ts"
 EXT_NAME="antigravity-subagent.ts"
 
 [ -f "$EXT_SRC" ] || { echo "missing extension source: $EXT_SRC" >&2; exit 1; }
+[ -f "$ACP_SRC" ] || { echo "missing ACP transport source: $ACP_SRC" >&2; exit 1; }
 
 # 1. Restore unmodified `agy` binaries in every OMP CLI bin root (if shadowed previously).
 restored=0
@@ -142,6 +144,12 @@ done
 
 # 5. Post-install verification.
 echo "--- verification ---"
+for ext_dir in "${EXT_DIRS[@]}"; do
+  if [ -e "$ext_dir/agy-acp.ts" ] || [ -L "$ext_dir/agy-acp.ts" ]; then
+    echo "FAIL: helper module must not be placed inside OMP extensions dir: $ext_dir/agy-acp.ts" >&2
+    exit 1
+  fi
+done
 if [ -d "$OMP_HOME" ]; then
   shadow_count=$(find "$OMP_HOME" -maxdepth 5 -name 'agy.real' 2>/dev/null | wc -l)
   [ "$shadow_count" -eq 0 ] || { echo "FAIL: $shadow_count agy.real shadow(s) remain" >&2; exit 1; }
@@ -157,7 +165,7 @@ else
 fi
 
 if command -v bun >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/antigravity-subagent.test.ts" ]; then
-  bun test "$SCRIPT_DIR/antigravity-subagent.test.ts"
+  bun test "$SCRIPT_DIR"
 fi
 
 echo "done: restored=$restored removed_artifacts=$removed_artifacts installed_extensions=$installed"

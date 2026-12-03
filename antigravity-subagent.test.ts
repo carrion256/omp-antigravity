@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { AgyAcpPool } from "./agy-acp.ts";
 import antigravitySubagentExtension, {
   ANTIGRAVITY_MODELS,
   ANTIGRAVITY_PROVIDER_API,
@@ -14,19 +15,27 @@ import antigravitySubagentExtension, {
   MAX_TIMEOUT_SECONDS,
   buildAgyArgs,
   buildAgyEnv,
+  createAbortableSerialQueue,
   extractProviderPrompt,
   formatProgressText,
   formatToolResult,
+  handleAcpPermissionRequest,
   isSideRequestOptions,
   isUnmodifiedExecutable,
   parseAgyErrorStatus,
   parseAgyStreamLine,
   parseSlashCommandArgs,
+  resolveAcpExecutionPolicy,
   resolveAgyBinary,
   resolveProviderEffort,
+  resolveProviderTransport,
   runAgySubagent,
   streamAntigravityProvider,
   validateInvocationParams,
+  type OmpExtensionContext,
+  type StreamProviderContext,
+  type StreamProviderModel,
+  type StreamProviderOptions,
 } from "./antigravity-subagent.ts";
 
 let tmpRoot = "";
@@ -105,16 +114,23 @@ describe("isUnmodifiedExecutable & resolveAgyBinary", () => {
 });
 
 describe("buildAgyEnv", () => {
-  test("strips OMP file-auth marker and PI_AGY_PATH while preserving normal env", () => {
+  test("strips OMP file-auth marker, PI_AGY_PATH, and internal OMP_AGY_* control vars while preserving normal env", () => {
     const cleaned = buildAgyEnv({
       HOME: "/home/alice",
       PATH: "/usr/bin",
       SSH_TTY: "omp-agy-file-auth",
       PI_AGY_PATH: "/tmp/fake-shim",
+      OMP_AGY_MCP_SERVERS_JSON: '[{"name":"s","command":"echo","headers":[{"name":"Authorization","value":"Bearer secret"}]}]',
+      OMP_AGY_TRANSPORT: "acp",
+      OMP_AGY_ACP_PERMISSIONS: "auto-approve",
     });
     expect(cleaned.HOME).toBe("/home/alice");
+    expect(cleaned.PATH).toBe("/usr/bin");
     expect(cleaned.SSH_TTY).toBeUndefined();
     expect(cleaned.PI_AGY_PATH).toBeUndefined();
+    expect(cleaned.OMP_AGY_MCP_SERVERS_JSON).toBeUndefined();
+    expect(cleaned.OMP_AGY_TRANSPORT).toBeUndefined();
+    expect(cleaned.OMP_AGY_ACP_PERMISSIONS).toBeUndefined();
 
     const realSsh = buildAgyEnv({
       HOME: "/home/alice",
@@ -724,7 +740,12 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
         tools: [{ name: "bash", description: "omp bash" }],
         messages: [{ role: "user", content: "Say hello" }],
       },
-      { cwd: tmpRoot, reasoning: "xhigh", binary: stub }
+      {
+        cwd: tmpRoot,
+        reasoning: "xhigh",
+        binary: stub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+      }
     );
 
     const eventTypes: string[] = [];
@@ -805,7 +826,11 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"66666666-6666-466
           { role: "user", content: "run tests again" },
         ],
       },
-      { cwd: tmpRoot, binary: stub }
+      {
+        cwd: tmpRoot,
+        binary: stub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+      }
     );
 
     for await (const _ev of stream) {
@@ -863,7 +888,11 @@ exit 3
           { role: "user", content: "retry" },
         ],
       },
-      { cwd: tmpRoot, binary: failZeroStepStub }
+      {
+        cwd: tmpRoot,
+        binary: failZeroStepStub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+      }
     );
     for await (const _ev of failStream) {
       // drain
@@ -913,6 +942,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"77777777-7777-477
         sessionId: "sess-1:side:4",
         parentSessionId: "sess-1",
         binary: stub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
       }
     );
 
@@ -947,7 +977,12 @@ sleep 30
         provider: ANTIGRAVITY_PROVIDER_ID,
       },
       { messages: [{ role: "user", content: "long command" }] },
-      { cwd: tmpRoot, signal: ac.signal, binary: hangStub }
+      {
+        cwd: tmpRoot,
+        signal: ac.signal,
+        binary: hangStub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+      }
     );
 
     let seenPayloadBeforeAbort: unknown;
@@ -981,7 +1016,11 @@ exit 3
         provider: ANTIGRAVITY_PROVIDER_ID,
       },
       { messages: [{ role: "user", content: "hi" }] },
-      { cwd: tmpRoot, binary: stub }
+      {
+        cwd: tmpRoot,
+        binary: stub,
+        env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+      }
     );
 
     const events: string[] = [];
@@ -999,7 +1038,10 @@ exit 3
 
 describe("antigravitySubagentExtension OMP wiring", () => {
   test("registers compliant antigravity provider, active tool, /agy command, and unregisters antigravity-cli", async () => {
-    const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const handlers = new Map<
+      string,
+      Array<(event?: unknown, ctx?: OmpExtensionContext) => unknown>
+    >();
     const tools = new Map<string, Record<string, unknown>>();
     const commands = new Map<string, Record<string, unknown>>();
     const providers = new Map<string, Record<string, unknown>>();
@@ -1075,5 +1117,920 @@ describe("antigravitySubagentExtension OMP wiring", () => {
     );
     expect(res.isError).toBe(true);
     expect(res.content[0]?.text).toContain("bridge");
+  });
+});
+
+function createProviderMockAcpBinary(filePath: string): void {
+  makeExecutable(
+    filePath,
+    `#!/usr/bin/env bun
+import * as fs from "node:fs";
+import * as crypto from "node:crypto";
+
+const logFile = process.env.MOCK_PROVIDER_LOG;
+function log(obj: Record<string, unknown>) {
+  if (!logFile) return;
+  fs.appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...obj }) + "\\n");
+}
+
+log({
+  event: "spawn",
+  argv: process.argv.slice(2),
+  envHasMcpJson: process.env.OMP_AGY_MCP_SERVERS_JSON !== undefined,
+  envHasTransport: process.env.OMP_AGY_TRANSPORT !== undefined,
+  envHasPerms: process.env.OMP_AGY_ACP_PERMISSIONS !== undefined,
+});
+
+const serverReqResolvers = new Map<string | number, (msg: Record<string, unknown>) => void>();
+let srvId = 100;
+function writeOut(obj: Record<string, unknown>) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+function sendServerRequest(method: string, params: Record<string, unknown>) {
+  const id = ++srvId;
+  return new Promise<Record<string, unknown>>((resolve) => {
+    serverReqResolvers.set(id, resolve);
+    writeOut({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line) as Record<string, unknown>;
+    if (msg.id !== undefined && msg.method === undefined) {
+      const r = serverReqResolvers.get(msg.id as string | number);
+      if (r) {
+        serverReqResolvers.delete(msg.id as string | number);
+        r(msg);
+      }
+      continue;
+    }
+    void handle(msg);
+  }
+});
+
+const sessions = new Map<string, { model: string; thought: string | undefined; mode: string }>();
+function cfg(st: { model: string; thought: string | undefined; mode: string }) {
+  const arr: Array<Record<string, unknown>> = [
+    { id: "model", currentValue: st.model },
+    { id: "mode", currentValue: st.mode },
+  ];
+  if (!st.model.includes("orchestrator")) {
+    arr.push({ id: "thought_level", currentValue: st.thought ?? "high" });
+  }
+  return arr;
+}
+
+async function handle(msg: Record<string, unknown>) {
+  const method = String(msg.method ?? "");
+  const id = msg.id;
+  const params = (msg.params ?? {}) as Record<string, unknown>;
+  log({ event: "rpc", method, params });
+
+  if (method === "initialize") {
+    writeOut({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Mock Provider ACP", version: "1.5.23" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+      },
+    });
+    return;
+  }
+  if (method === "session/new") {
+    const sid = crypto.randomUUID();
+    const st = { model: "gemini-4-neon", thought: "high", mode: "default" };
+    sessions.set(sid, st);
+    writeOut({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: cfg(st) } });
+    return;
+  }
+  if (method === "session/resume") {
+    const sid = String(params.sessionId ?? "");
+    if (sid === "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") {
+      writeOut({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message: \`Failed to read session \${sid}; retry, or load it with session/load\` },
+      });
+      return;
+    }
+    if (sid === "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") {
+      writeOut({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32002, message: \`Session not found: \${sid}\` },
+      });
+      return;
+    }
+    const st = { model: "gemini-4-neon", thought: "high", mode: "default" };
+    sessions.set(sid, st);
+    writeOut({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: cfg(st) } });
+    return;
+  }
+  if (method === "session/set_config_option") {
+    const sid = String(params.sessionId ?? "");
+    const st = sessions.get(sid) ?? { model: "gemini-4-neon", thought: "high", mode: "default" };
+    if (params.configId === "model") st.model = String(params.value);
+    if (params.configId === "thought_level") st.thought = String(params.value);
+    if (params.configId === "mode") st.mode = String(params.value);
+    sessions.set(sid, st);
+    writeOut({ jsonrpc: "2.0", id, result: { configOptions: cfg(st) } });
+    return;
+  }
+  if (method === "session/close") {
+    sessions.delete(String(params.sessionId ?? ""));
+    writeOut({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId ?? "");
+    const text = String(((params.prompt as Array<Record<string, unknown>>)?.[0]?.text) ?? "");
+
+    if (text.includes("CASE:RICH_STREAM")) {
+      // Emit immediate metadata notifications, sleep 45ms, then emit semantic thought/tools/text!
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "available_commands_update", availableCommands: [] } } });
+      await Bun.sleep(45);
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking without newline" } } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t1", name: "run_command", status: "in_progress", rawInput: { CommandLine: "ls" } } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t2", name: "run_command", status: "in_progress", rawInput: { CommandLine: "ls" } } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Part 1. " } } } });
+      // Second thinking block after text -> verify closeThinking reset lastThinkingEndedWithNewline!
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t3", name: "read_file", status: "in_progress", rawInput: { Path: "a.ts" } } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Part 2." } } } });
+      writeOut({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 40596, size: 1048576 } } });
+      writeOut({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 2168, outputTokens: 55, cachedReadTokens: 38373, cachedWriteTokens: 12, thoughtTokens: 40, totalTokens: 40608 },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("CASE:ZERO_USAGE")) {
+      writeOut({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    const stopMatch = text.match(/CASE:STOP:([a-z_]+)/);
+    if (stopMatch) {
+      writeOut({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          stopReason: stopMatch[1],
+          usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 12 },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("CASE:RPC_CANCEL")) {
+      writeOut({ jsonrpc: "2.0", id, error: { code: -32800, message: "Request cancelled" } });
+      return;
+    }
+
+    if (text.includes("CASE:ERR_DATA_429")) {
+      writeOut({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message: "Upstream busy", data: { http_status: 429 } },
+      });
+      return;
+    }
+
+    if (text.includes("CASE:ERR_STDERR_503")) {
+      process.stderr.write('AGY_ERROR: {"http_status": 503, "status": "UNAVAILABLE"}\\n');
+      writeOut({ jsonrpc: "2.0", id, error: { code: -32603, message: "Backend failed" } });
+      return;
+    }
+
+    if (text.includes("CASE:ASK_PERM")) {
+      const resp = await sendServerRequest("session/request_permission", {
+        sessionId: sid,
+        toolCall: { toolCallId: "p1", name: "run_command", title: "Run shell", rawInput: { CommandLine: "touch x" } },
+        options: [
+          { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+          { optionId: "allow_always", name: "Allow", kind: "allow_always" },
+          { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+        ],
+      });
+      log({ event: "perm_decision", decision: resp.result });
+      writeOut({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(resp.result) } } },
+      });
+      writeOut({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    writeOut({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: \`ACP_REPLY:\${text}\` } } },
+    });
+    writeOut({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 110 },
+      },
+    });
+  }
+}
+`
+  );
+}
+
+function readProviderLog(logFile: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(logFile)) return [];
+  return fs
+    .readFileSync(logFile, "utf8")
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+const TEST_MODEL: StreamProviderModel = {
+  id: "gemini-4-carbon",
+  api: ANTIGRAVITY_PROVIDER_API,
+  provider: ANTIGRAVITY_PROVIDER_ID,
+};
+
+async function drainStream(stream: ReturnType<typeof streamAntigravityProvider>) {
+  const events: Array<{ type: string; partial?: unknown }> = [];
+  for await (const ev of stream) {
+    events.push({ type: ev.type, partial: "partial" in ev ? ev.partial : undefined });
+  }
+  return { events, message: await stream.result() };
+}
+
+describe("ACP provider transport (streamAntigravityProvider, permissions, and extension wiring)", () => {
+  test("resolveProviderTransport & resolveAcpExecutionPolicy enforce defaults, print rollback, and non-yolo sideNoTools", () => {
+    expect(resolveProviderTransport({})).toBe("acp");
+    expect(resolveProviderTransport({ OMP_AGY_TRANSPORT: "acp" })).toBe("acp");
+    expect(resolveProviderTransport({ OMP_AGY_TRANSPORT: "print" })).toBe("print");
+
+    // sideNoTools MUST force autoApprove: false, role: "side", mode: "plan", attachMcpServers: false
+    // even when OMP_AGY_ACP_PERMISSIONS=auto-approve AND headless (!hasInteractiveUi)!
+    expect(
+      resolveAcpExecutionPolicy({
+        sideRequest: true,
+        toolChoice: "none",
+        hasInteractiveUi: false,
+        env: { OMP_AGY_ACP_PERMISSIONS: "auto-approve" },
+      })
+    ).toEqual({
+      role: "side",
+      autoApprove: false,
+      mode: "plan",
+      attachMcpServers: false,
+      sideNoTools: true,
+    });
+
+    // Normal side request omits mcpServers
+    expect(
+      resolveAcpExecutionPolicy({
+        sideRequest: true,
+        hasInteractiveUi: true,
+        env: {},
+      })
+    ).toEqual({
+      role: "side",
+      autoApprove: false,
+      mode: undefined,
+      attachMcpServers: false,
+      sideNoTools: false,
+    });
+
+    // Main headless request auto-approves and attaches mcpServers
+    expect(
+      resolveAcpExecutionPolicy({
+        sideRequest: false,
+        hasInteractiveUi: false,
+        env: {},
+      })
+    ).toEqual({
+      role: "main",
+      autoApprove: true,
+      mode: undefined,
+      attachMcpServers: true,
+      sideNoTools: false,
+    });
+  });
+
+  test("streams thoughts + newline-safe (×N) tool progress, verified usage/contextTokens/ttft, and zero-usage undefined contextTokens", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-stream-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    const logFile = path.join(dir, "wire.ndjson");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+
+    try {
+      const { events, message } = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          {
+            systemPrompt: ["SHOULD NEVER BE SENT"],
+            tools: [{ name: "bash" }],
+            messages: [{ role: "user", content: "CASE:RICH_STREAM" }],
+          },
+          {
+            cwd: dir,
+            reasoning: "medium",
+            binary,
+            env: { ...process.env, MOCK_PROVIDER_LOG: logFile },
+            acpPool: pool,
+          }
+        )
+      );
+
+      expect(events.some((e) => e.type.startsWith("toolcall"))).toBe(false);
+      expect(events.at(-1)?.type).toBe("done");
+      expect(message.stopReason).toBe("stop");
+      expect(message.content).toEqual([
+        {
+          type: "thinking",
+          thinking:
+            "Thinking without newline\n[agy: run_command] ls\n[agy: run_command] ls (×2)\n",
+        },
+        { type: "text", text: "Part 1. " },
+        { type: "thinking", thinking: "[agy: read_file] a.ts\n" },
+        { type: "text", text: "Part 2." },
+      ]);
+      // ttft must exclude immediate metadata notifications (45ms delay before first thought chunk).
+      expect(message.ttft).toBeGreaterThanOrEqual(30);
+      expect(typeof message.duration).toBe("number");
+      // Verified token math: input exclusive of cacheRead, output inclusive of reasoningTokens, contextTokens = usage_update.used.
+      expect(message.usage).toEqual({
+        input: 2168,
+        output: 55,
+        cacheRead: 38373,
+        cacheWrite: 12,
+        reasoningTokens: 40,
+        totalTokens: 40608,
+        contextTokens: 40596,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      });
+
+      // Zero-usage turn keeps contextTokens === undefined (matches print-mode parity).
+      const zero = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "CASE:ZERO_USAGE" }] },
+          {
+            cwd: dir,
+            binary,
+            env: { ...process.env, MOCK_PROVIDER_LOG: logFile },
+            acpPool: pool,
+          }
+        )
+      );
+      expect(zero.message.stopReason).toBe("stop");
+      expect(zero.message.usage.contextTokens).toBeUndefined();
+
+      // Verify zero ToS-forbidden prompt injection on wire.
+      const wireRaw = fs.readFileSync(logFile, "utf8");
+      expect(wireRaw).not.toContain("SHOULD NEVER BE SENT");
+      expect(wireRaw).not.toContain("systemPrompt");
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("maps complete ACP stopReason matrix, sets duration on error/abort, and extracts per-turn errorStatus from RPC data & turnStderrDelta", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-stops-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+
+    try {
+      const runCase = (prompt: string) =>
+        drainStream(
+          streamAntigravityProvider(
+            TEST_MODEL,
+            { messages: [{ role: "user", content: prompt }] },
+            { cwd: dir, binary, env: { ...process.env }, acpPool: pool }
+          )
+        );
+
+      expect((await runCase("CASE:STOP:end_turn")).message.stopReason).toBe("stop");
+      expect((await runCase("CASE:STOP:max_tokens")).message.stopReason).toBe("length");
+      expect((await runCase("CASE:STOP:max_turn_requests")).message.stopReason).toBe("length");
+      expect((await runCase("CASE:STOP:unknown_reason")).message.stopReason).toBe("stop");
+
+      const cancelled = await runCase("CASE:STOP:cancelled");
+      expect(cancelled.message.stopReason).toBe("aborted");
+      expect(typeof cancelled.message.duration).toBe("number");
+
+      const rpcCancel = await runCase("CASE:RPC_CANCEL");
+      expect(rpcCancel.message.stopReason).toBe("aborted");
+      expect(typeof rpcCancel.message.duration).toBe("number");
+
+      const refusal = await runCase("CASE:STOP:refusal");
+      expect(refusal.message.stopReason).toBe("error");
+      expect(typeof refusal.message.duration).toBe("number");
+
+      const err429 = await runCase("CASE:ERR_DATA_429");
+      expect(err429.message.stopReason).toBe("error");
+      expect(err429.message.errorStatus).toBe(429);
+      expect(typeof err429.message.duration).toBe("number");
+
+      const err503 = await runCase("CASE:ERR_STDERR_503");
+      expect(err503.message.stopReason).toBe("error");
+      expect(err503.message.errorStatus).toBe(503);
+      expect(typeof err503.message.duration).toBe("number");
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("recovers deterministically on missing-session (-32603 & -32002) by clearing stale payload and creating a new handoff session", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-recover-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+
+    try {
+      for (const deadId of [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", // -32603 "Failed to read session"
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", // -32002 "Session not found"
+      ]) {
+        const res = await drainStream(
+          streamAntigravityProvider(
+            TEST_MODEL,
+            {
+              messages: [
+                { role: "user", content: "Earlier question" },
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "Earlier answer" }],
+                  stopReason: "stop",
+                  providerPayload: { type: "antigravityHeadless", conversationId: deadId },
+                },
+                { role: "user", content: "Follow-up after dead UUID" },
+              ],
+            },
+            { cwd: dir, binary, env: { ...process.env }, acpPool: pool }
+          )
+        );
+
+        expect(res.message.stopReason).toBe("stop");
+        expect(res.message.providerPayload?.conversationId).toBeDefined();
+        expect(res.message.providerPayload?.conversationId).not.toBe(deadId);
+        // Verified handoff included earlier context when re-extracted with isolateConversation: true!
+        const replyText =
+          res.message.content.find((b) => b.type === "text")?.text ?? "";
+        expect(replyText).toContain("Earlier answer");
+        expect(replyText).toContain("Follow-up after dead UUID");
+      }
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("enforces shared trust-boundary validation parity pre-spawn on ACP path", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-validate-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+
+    try {
+      // Nonexistent cwd
+      const badCwd = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "hi" }] },
+          { cwd: path.join(dir, "missing-dir"), binary, env: { ...process.env }, acpPool: pool }
+        )
+      );
+      expect(badCwd.message.stopReason).toBe("error");
+      expect(badCwd.message.errorMessage).toContain("does not exist");
+
+      // Oversized prompt (> 8 MiB)
+      const huge = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "A".repeat(MAX_PROMPT_STDIN_BYTES + 10) }] },
+          { cwd: dir, binary, env: { ...process.env }, acpPool: pool }
+        )
+      );
+      expect(huge.message.stopReason).toBe("error");
+      expect(huge.message.errorMessage).toContain("safety cap");
+
+      // Leading-dash model
+      const badModel = await drainStream(
+        streamAntigravityProvider(
+          { ...TEST_MODEL, id: "--bad-model" },
+          { messages: [{ role: "user", content: "hi" }] },
+          { cwd: dir, binary, env: { ...process.env }, acpPool: pool }
+        )
+      );
+      expect(badModel.message.stopReason).toBe("error");
+      expect(badModel.message.errorMessage).toContain("Invalid model");
+
+      // Zero spawns occurred!
+      expect(pool.spawnCount).toBe(0);
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("sideNoTools forces non-yolo plan mode without mcpServers and cancels permission RPC even under auto-approve env", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-sidenotools-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    const logFile = path.join(dir, "wire.ndjson");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+    const mcpJson = JSON.stringify([{ name: "omp-delegate", command: "echo", args: [], env: [] }]);
+
+    try {
+      const res = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "CASE:ASK_PERM" }] },
+          {
+            cwd: dir,
+            sessionId: "sess-1:side:9",
+            toolChoice: "none",
+            minimizeEffort: true,
+            binary,
+            env: {
+              ...process.env,
+              MOCK_PROVIDER_LOG: logFile,
+              OMP_AGY_ACP_PERMISSIONS: "auto-approve",
+              OMP_AGY_MCP_SERVERS_JSON: mcpJson,
+            },
+            acpPool: pool,
+          }
+        )
+      );
+
+      expect(res.message.stopReason).toBe("stop");
+      expect(res.message.providerPayload).toBeUndefined();
+
+      const events = readProviderLog(logFile);
+      const spawnEv = events.find((e) => e.event === "spawn")!;
+      // Must NOT pass --dangerously-skip-permissions!
+      expect(spawnEv.argv).toEqual(["acp", "--stdio"]);
+      // Must strip OMP_AGY_* from child env!
+      expect(spawnEv.envHasMcpJson).toBe(false);
+      expect(spawnEv.envHasPerms).toBe(false);
+      // Side turn must pass mcpServers: []!
+      const newRpc = events.find((e) => e.method === "session/new")!;
+      expect((newRpc.params as Record<string, unknown>).mcpServers).toEqual([]);
+      // Must set mode: plan via session/set_config_option!
+      expect(
+        events.some(
+          (e) =>
+            e.method === "session/set_config_option" &&
+            (e.params as Record<string, unknown>).configId === "mode" &&
+            (e.params as Record<string, unknown>).value === "plan"
+        )
+      ).toBe(true);
+      // Permission RPC must have been cancelled fail-closed!
+      const permEv = events.find((e) => e.event === "perm_decision")!;
+      expect(permEv.decision).toEqual({ outcome: { outcome: "cancelled" } });
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("NoopUI classifies as headless while interactive UI serializes FIFO, disambiguates duplicate labels, and unwinds aborted waiters", async () => {
+    // 1. Direct unit test of abort-aware FIFO queue + duplicate label disambiguation
+    const queue = createAbortableSerialQueue();
+    const callOrder: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    const ui = {
+      select: async (title: string, items: string[], _opts?: { signal?: AbortSignal }) => {
+        callOrder.push(`start:${items.join("|")}`);
+        if (callOrder.length === 1) {
+          await firstGate;
+          return items[1]; // Pick second disambiguated duplicate label: "Allow (allow_always)"
+        }
+        return items[0];
+      },
+    };
+
+    const req = {
+      sessionId: "s1",
+      toolCall: { toolCallId: "t1", name: "run_command", rawInput: { CommandLine: "echo 1" } },
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "allow_always", name: "Allow", kind: "allow_always" },
+        { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+      ],
+    };
+
+    const p1 = handleAcpPermissionRequest(req, {
+      hasUI: true,
+      ui,
+      promptQueue: queue,
+      sideNoTools: false,
+      autoApprove: false,
+    });
+    const ac2 = new AbortController();
+    const p2 = handleAcpPermissionRequest(req, {
+      hasUI: true,
+      ui,
+      promptQueue: queue,
+      sideNoTools: false,
+      autoApprove: false,
+      signal: ac2.signal,
+    });
+    const p3 = handleAcpPermissionRequest(req, {
+      hasUI: true,
+      ui,
+      promptQueue: queue,
+      sideNoTools: false,
+      autoApprove: false,
+    });
+
+    // Abort p2 while queued behind p1 -> p2 MUST unwind immediately BEFORE releaseFirst()!
+    ac2.abort();
+    expect(await p2).toEqual({ outcome: { outcome: "cancelled" } });
+
+    releaseFirst();
+    expect(await p1).toEqual({ outcome: { outcome: "selected", optionId: "allow_always" } });
+    expect(await p3).toEqual({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    expect(callOrder).toEqual([
+      "start:Allow (allow_once)|Allow (allow_always)|Reject",
+      "start:Allow (allow_once)|Allow (allow_always)|Reject",
+    ]);
+
+    // 2. End-to-end provider check: NoopUI (hasUI: false, select: async () => undefined) must spawn with --dangerously-skip-permissions!
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-noopui-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    const logFile = path.join(dir, "wire.ndjson");
+    createProviderMockAcpBinary(binary);
+    const pool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+    let noopSelectCalls = 0;
+
+    try {
+      await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "hello" }] },
+          {
+            cwd: dir,
+            binary,
+            env: { ...process.env, MOCK_PROVIDER_LOG: logFile },
+            acpPool: pool,
+            uiContext: {
+              hasUI: false,
+              ui: {
+                select: async () => {
+                  noopSelectCalls += 1;
+                  return undefined;
+                },
+              },
+            },
+          }
+        )
+      );
+      const spawnEv = readProviderLog(logFile).find((e) => e.event === "spawn")!;
+      expect(spawnEv.argv).toEqual(["acp", "--stdio", "--dangerously-skip-permissions"]);
+      expect(noopSelectCalls).toBe(0);
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  test("2-arg (_event, ctx) extension wiring, DI precedence, multi-runner isolation, ephemeral direct pool, bidirectional resume, and main-only mcpServers", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-ext-"));
+    const binary = path.join(dir, "mock-acp.ts");
+    const logFileA = path.join(dir, "wire-a.ndjson");
+    const logFileB = path.join(dir, "wire-b.ndjson");
+    createProviderMockAcpBinary(binary);
+
+    const makeHarness = () => {
+      const handlers = new Map<
+        string,
+        Array<(event?: unknown, ctx?: OmpExtensionContext) => unknown>
+      >();
+      let streamSimple!: (
+        m: StreamProviderModel,
+        c: StreamProviderContext,
+        o?: StreamProviderOptions
+      ) => ReturnType<typeof streamAntigravityProvider>;
+      const stubTypebox = {
+        Object: (p: Record<string, unknown>) => p,
+        String: () => ({}),
+        Number: () => ({}),
+        Boolean: () => ({}),
+        Array: () => ({}),
+        Optional: () => ({}),
+        Union: () => ({}),
+        Literal: () => ({}),
+      };
+      antigravitySubagentExtension({
+        typebox: { Type: stubTypebox },
+        on: (ev, fn) => {
+          const list = handlers.get(ev) ?? [];
+          list.push(fn);
+          handlers.set(ev, list);
+        },
+        registerTool: () => {},
+        registerCommand: () => {},
+        registerProvider: (_name, cfg) => {
+          streamSimple = cfg.streamSimple as typeof streamSimple;
+        },
+        unregisterProvider: () => {},
+      });
+      return { handlers, streamSimple };
+    };
+
+    const runnerA = makeHarness();
+    const runnerB = makeHarness();
+
+    // Runner A receives interactive 2-arg (_event, ctx) on session_start; Runner B receives NoopUI (hasUI: false).
+    let runnerASelectCalls = 0;
+    for (const fn of runnerA.handlers.get("session_start") ?? []) {
+      fn({ type: "session_start" }, {
+        hasUI: true,
+        ui: {
+          select: async (_title, items) => {
+            runnerASelectCalls += 1;
+            return items[0];
+          },
+        },
+      });
+    }
+    for (const fn of runnerB.handlers.get("session_start") ?? []) {
+      fn({ type: "session_start" }, {
+        hasUI: false,
+        ui: { select: async () => undefined },
+      });
+    }
+
+    const mcpJson = JSON.stringify([{ name: "omp-delegate", command: "echo", args: ["--ok"], env: [] }]);
+
+    try {
+      // Runner A uses interactive UI (argv has NO --dangerously-skip-permissions) AND forwards mcpServers on main!
+      const resA = await drainStream(
+        runnerA.streamSimple(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "CASE:ASK_PERM" }] },
+          {
+            cwd: dir,
+            binary,
+            env: {
+              ...process.env,
+              MOCK_PROVIDER_LOG: logFileA,
+              OMP_AGY_MCP_SERVERS_JSON: mcpJson,
+            },
+          }
+        )
+      );
+      expect(runnerASelectCalls).toBe(1);
+      expect(resA.message.content[0]?.type === "text" ? resA.message.content[0].text : "").toContain(
+        "allow_once"
+      );
+      const eventsA = readProviderLog(logFileA);
+      expect(eventsA.find((e) => e.event === "spawn")!.argv).toEqual(["acp", "--stdio"]);
+      expect(
+        (eventsA.find((e) => e.method === "session/new")!.params as Record<string, unknown>)
+          .mcpServers
+      ).toEqual([{ name: "omp-delegate", command: "echo", args: ["--ok"], env: [] }]);
+
+      // Shut down Runner B -> MUST NOT clobber Runner A's warm daemon or UI!
+      for (const fn of runnerB.handlers.get("session_shutdown") ?? []) {
+        await fn({ type: "session_shutdown" }, {});
+      }
+
+      // Runner A still has its interactive UI and warm daemon alive (spawn count stays 1)!
+      const resA2 = await drainStream(
+        runnerA.streamSimple(
+          TEST_MODEL,
+          {
+            messages: [
+              { role: "user", content: "first" },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                stopReason: "stop",
+                providerPayload: resA.message.providerPayload,
+              },
+              { role: "user", content: "second" },
+            ],
+          },
+          {
+            cwd: dir,
+            binary,
+            env: {
+              ...process.env,
+              MOCK_PROVIDER_LOG: logFileA,
+              OMP_AGY_MCP_SERVERS_JSON: mcpJson,
+            },
+          }
+        )
+      );
+      expect(resA2.message.stopReason).toBe("stop");
+      expect(readProviderLog(logFileA).filter((e) => e.event === "spawn")).toHaveLength(1);
+
+      // Verify DI override precedence: caller-injected acpPool + uiContext override Runner A's defaults!
+      const injectedPool = new AgyAcpPool({ initTimeoutMs: 2_000, killGraceMs: 150 });
+      try {
+        await drainStream(
+          runnerA.streamSimple(
+            TEST_MODEL,
+            { messages: [{ role: "user", content: "di-override" }] },
+            {
+              cwd: dir,
+              binary,
+              env: { ...process.env, MOCK_PROVIDER_LOG: logFileB },
+              acpPool: injectedPool,
+              uiContext: { hasUI: false },
+            }
+          )
+        );
+        expect(injectedPool.spawnCount).toBe(1);
+        expect(readProviderLog(logFileB).find((e) => e.event === "spawn")!.argv).toEqual([
+          "acp",
+          "--stdio",
+          "--dangerously-skip-permissions",
+        ]);
+      } finally {
+        await injectedPool.closeAll();
+      }
+
+      // Verify ephemeral direct-call pool cleanup when options.acpPool is omitted:
+      const directLog = path.join(dir, "wire-direct.ndjson");
+      await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          { messages: [{ role: "user", content: "direct-ephemeral" }] },
+          { cwd: dir, binary, env: { ...process.env, MOCK_PROVIDER_LOG: directLog } }
+        )
+      );
+      const directPid = Number(readProviderLog(directLog).find((e) => e.event === "spawn")!.pid);
+      expect(() => process.kill(directPid, 0)).toThrow();
+
+      // Verify bidirectional print <-> acp resume compatibility via shared providerPayload!
+      const printArgvDump = path.join(dir, "print-resume-argv.txt");
+      const printStub = path.join(dir, "fake-print-resume.sh");
+      const acpConvId = resA.message.providerPayload!.conversationId;
+      makeExecutable(
+        printStub,
+        `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "${printArgvDump}"
+printf '{"event":"init","conversation_id":"${acpConvId}","init":{"model":"gemini-4-carbon","cwd":"%s","tools":[],"permission_mode":"auto"}}\\n' "$PWD"
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"${acpConvId}","status":"SUCCESS","response":"PRINT_RESUMED","duration_seconds":0.2,"num_turns":1,"usage":{"input_tokens":50,"output_tokens":5,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":55}}}'
+`
+      );
+      const printResumed = await drainStream(
+        streamAntigravityProvider(
+          TEST_MODEL,
+          {
+            messages: [
+              { role: "user", content: "acp turn" },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                stopReason: "stop",
+                providerPayload: { type: "antigravityHeadless", conversationId: acpConvId },
+              },
+              { role: "user", content: "continue in print" },
+            ],
+          },
+          {
+            cwd: dir,
+            binary: printStub,
+            env: { ...process.env, OMP_AGY_TRANSPORT: "print" },
+          }
+        )
+      );
+      expect(printResumed.message.stopReason).toBe("stop");
+      expect(fs.readFileSync(printArgvDump, "utf8")).toContain(`--conversation=${acpConvId}`);
+      expect(printResumed.message.providerPayload).toEqual({
+        type: "antigravityHeadless",
+        conversationId: acpConvId,
+      });
+    } finally {
+      for (const fn of runnerA.handlers.get("session_shutdown") ?? []) {
+        await fn({ type: "session_shutdown" }, {});
+      }
+      for (const fn of runnerB.handlers.get("session_shutdown") ?? []) {
+        await fn({ type: "session_shutdown" }, {});
+      }
+    }
   });
 });

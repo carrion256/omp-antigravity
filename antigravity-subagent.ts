@@ -21,6 +21,18 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import {
+  AgyAcpConnectionError,
+  AgyAcpPool,
+  AgyAcpRpcError,
+  AgyAcpSessionNotFoundError,
+  isAbortError,
+  parseExtraMcpServersEnv,
+  type AgyAcpPermissionDecision,
+  type AgyAcpPermissionRequest,
+  type AgyAcpPoolRole,
+} from "./agy-acp.ts";
+
 export type AgyEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AgyMode = "auto" | "accept-edits" | "plan";
 
@@ -344,8 +356,15 @@ export function resolveAgyBinary(options?: {
 
 /**
  * Builds the subprocess environment for `agy` without touching native `~/.gemini` auth
- * while stripping OMP-internal auth/binary override markers.
+ * while stripping OMP-internal auth/binary override markers and extension-only control vars.
  */
+const STRIPPED_AGY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_AGY_PATH",
+  "OMP_AGY_MCP_SERVERS_JSON",
+  "OMP_AGY_TRANSPORT",
+  "OMP_AGY_ACP_PERMISSIONS",
+]);
+
 export function buildAgyEnv(
   baseEnv: Readonly<Record<string, string | undefined>> = process.env
 ): Record<string, string> {
@@ -354,7 +373,7 @@ export function buildAgyEnv(
     if (value === undefined) {
       continue;
     }
-    if (key === "PI_AGY_PATH") {
+    if (STRIPPED_AGY_ENV_KEYS.has(key)) {
       continue;
     }
     if (key === "SSH_TTY" && value === "omp-agy-file-auth") {
@@ -1917,6 +1936,35 @@ export interface StreamProviderContext {
   readonly tools?: unknown;
 }
 
+export type ProviderTransport = "acp" | "print";
+
+export interface AcpExecutionPolicy {
+  readonly role: AgyAcpPoolRole;
+  readonly autoApprove: boolean;
+  readonly mode?: AgyMode;
+  readonly attachMcpServers: boolean;
+  readonly sideNoTools: boolean;
+}
+
+export interface AbortableSerialQueue {
+  enqueue<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T | undefined>;
+}
+
+export interface OmpExtensionUIContext {
+  notify?: (message: string, level?: "info" | "warning" | "error") => void;
+  select?: (
+    title: string,
+    items: string[],
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<string | undefined>;
+}
+
+export interface ProviderUiContext {
+  readonly hasUI: boolean;
+  readonly ui?: OmpExtensionUIContext;
+  readonly promptQueue?: AbortableSerialQueue;
+}
+
 export interface StreamProviderOptions {
   readonly cwd?: string;
   readonly reasoning?: string;
@@ -1929,17 +1977,294 @@ export interface StreamProviderOptions {
   readonly initiatorOverride?: string;
   readonly binary?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly acpPool?: AgyAcpPool;
+  readonly uiContext?: ProviderUiContext;
+}
+
+/**
+ * Resolves the active provider transport: compliant `agy acp --stdio` by default,
+ * with instant runtime rollback to `agy -p` via `OMP_AGY_TRANSPORT=print`.
+ */
+export function resolveProviderTransport(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ProviderTransport {
+  return env.OMP_AGY_TRANSPORT?.trim().toLowerCase() === "print" ? "print" : "acp";
+}
+
+/**
+ * Computes ACP pool role, permission approval mode, session mode, and additive MCP
+ * attachment policy. Enforces non-yolo defense-in-depth for `sideNoTools` turns.
+ */
+export function resolveAcpExecutionPolicy(params: {
+  readonly sideRequest: boolean;
+  readonly toolChoice?: unknown;
+  readonly hasInteractiveUi: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): AcpExecutionPolicy {
+  const env = params.env ?? process.env;
+  const sideNoTools = params.sideRequest && params.toolChoice === "none";
+  if (sideNoTools) {
+    return {
+      role: "side",
+      autoApprove: false,
+      mode: "plan",
+      attachMcpServers: false,
+      sideNoTools: true,
+    };
+  }
+  const autoApprove =
+    env.OMP_AGY_ACP_PERMISSIONS?.trim().toLowerCase() === "auto-approve" ||
+    !params.hasInteractiveUi;
+  if (params.sideRequest) {
+    return {
+      role: "side",
+      autoApprove,
+      mode: undefined,
+      attachMcpServers: false,
+      sideNoTools: false,
+    };
+  }
+  return {
+    role: "main",
+    autoApprove,
+    mode: undefined,
+    attachMcpServers: true,
+    sideNoTools: false,
+  };
+}
+
+/**
+ * FIFO serial queue whose queued waiters unwind immediately when their AbortSignal fires,
+ * preventing an aborted turn from stalling behind an earlier turn's modal UI prompt.
+ */
+export function createAbortableSerialQueue(): AbortableSerialQueue {
+  let active = false;
+  interface QueueWaiter {
+    readonly run: () => void;
+    readonly abort: () => void;
+    settled: boolean;
+  }
+  const waiters: QueueWaiter[] = [];
+
+  const pump = () => {
+    if (active) {
+      return;
+    }
+    while (waiters.length > 0) {
+      const next = waiters.shift()!;
+      if (next.settled) {
+        continue;
+      }
+      active = true;
+      next.run();
+      return;
+    }
+  };
+
+  return {
+    enqueue<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+      if (signal?.aborted) {
+        return Promise.resolve(undefined);
+      }
+
+      return new Promise<T | undefined>((resolve, reject) => {
+        let onAbort: (() => void) | undefined;
+        const cleanupAbort = () => {
+          if (onAbort && signal) {
+            signal.removeEventListener("abort", onAbort);
+            onAbort = undefined;
+          }
+        };
+
+        const waiter: QueueWaiter = {
+          settled: false,
+          run: () => {
+            waiter.settled = true;
+            cleanupAbort();
+            if (signal?.aborted) {
+              active = false;
+              resolve(undefined);
+              pump();
+              return;
+            }
+            Promise.resolve()
+              .then(task)
+              .then(
+                (val) => {
+                  active = false;
+                  resolve(val);
+                  pump();
+                },
+                (err) => {
+                  active = false;
+                  reject(err);
+                  pump();
+                }
+              );
+          },
+          abort: () => {
+            if (waiter.settled) {
+              return;
+            }
+            waiter.settled = true;
+            cleanupAbort();
+            const idx = waiters.indexOf(waiter);
+            if (idx >= 0) {
+              waiters.splice(idx, 1);
+            }
+            resolve(undefined);
+          },
+        };
+
+        if (signal) {
+          onAbort = () => waiter.abort();
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        waiters.push(waiter);
+        pump();
+      });
+    },
+  };
+}
+
+/**
+ * Deterministic ACP `session/request_permission` responder:
+ *   - Fails closed (`cancelled`) on `sideNoTools`, aborted signals, missing/non-interactive UI,
+ *     or dismissed/throwing prompts.
+ *   - Serializes interactive `ctx.ui.select` calls through an abort-aware FIFO queue and
+ *     disambiguates duplicate option labels 1:1 back to server `optionId`.
+ */
+export async function handleAcpPermissionRequest(
+  req: AgyAcpPermissionRequest,
+  opts: {
+    readonly hasUI: boolean;
+    readonly ui?: OmpExtensionUIContext;
+    readonly promptQueue?: AbortableSerialQueue;
+    readonly sideNoTools: boolean;
+    readonly autoApprove: boolean;
+    readonly signal?: AbortSignal;
+  }
+): Promise<AgyAcpPermissionDecision> {
+  if (opts.sideNoTools || opts.signal?.aborted) {
+    return { outcome: { outcome: "cancelled" } };
+  }
+  if (
+    !opts.hasUI ||
+    typeof opts.ui?.select !== "function" ||
+    opts.autoApprove ||
+    req.options.length === 0
+  ) {
+    return { outcome: { outcome: "cancelled" } };
+  }
+
+  const labelCounts = new Map<string, number>();
+  for (const opt of req.options) {
+    labelCounts.set(opt.name, (labelCounts.get(opt.name) ?? 0) + 1);
+  }
+
+  const labelToOptionId = new Map<string, string>();
+  const labels: string[] = [];
+  for (let i = 0; i < req.options.length; i += 1) {
+    const opt = req.options[i]!;
+    let label =
+      (labelCounts.get(opt.name) ?? 0) > 1 ? `${opt.name} (${opt.optionId})` : opt.name;
+    if (labelToOptionId.has(label)) {
+      label = `${label} #${i + 1}`;
+    }
+    labelToOptionId.set(label, opt.optionId);
+    labels.push(label);
+  }
+
+  const toolName = req.toolCall?.title ?? req.toolCall?.name ?? "tool call";
+  const rawInput = req.toolCall?.rawInput ?? req.toolCall?.args;
+  const paramsSummary = summarizeToolParameters(rawInput);
+  const title = paramsSummary
+    ? `Antigravity permission: ${toolName} (${paramsSummary})`
+    : `Antigravity permission: ${toolName}`;
+
+  const runSelect = async (): Promise<string | undefined> => {
+    if (opts.signal?.aborted) {
+      return undefined;
+    }
+    return opts.ui!.select!(title, labels, { signal: opts.signal });
+  };
+
+  try {
+    const selectedLabel = opts.promptQueue
+      ? await opts.promptQueue.enqueue(runSelect, opts.signal)
+      : await runSelect();
+    if (selectedLabel && !opts.signal?.aborted) {
+      const optionId = labelToOptionId.get(selectedLabel);
+      if (optionId) {
+        return { outcome: { outcome: "selected", optionId } };
+      }
+    }
+  } catch {
+    // Fail closed on UI prompt errors.
+  }
+  return { outcome: { outcome: "cancelled" } };
+}
+
+function extractStatusFromRecord(record: Readonly<Record<string, unknown>>): number | undefined {
+  for (const key of ["http_status", "httpStatus", "status_code", "http_code", "code"]) {
+    const val = asFiniteNumber(record[key]);
+    if (val !== undefined && val >= 100 && val <= 599) {
+      return Math.trunc(val);
+    }
+  }
+  for (const key of ["status", "canonical_status", "error_code", "short_error"]) {
+    const str = asNonEmptyString(record[key])?.toUpperCase();
+    if (str && CANONICAL_STATUS_TO_HTTP[str] !== undefined) {
+      return CANONICAL_STATUS_TO_HTTP[str];
+    }
+  }
+  return undefined;
+}
+
+function extractAcpErrorStatus(err: unknown): number | undefined {
+  if (err instanceof AgyAcpRpcError) {
+    if (isRecord(err.data)) {
+      const fromData = extractStatusFromRecord(err.data);
+      if (fromData !== undefined) {
+        return fromData;
+      }
+    } else if (typeof err.data === "string") {
+      const fromDataStr = parseAgyErrorStatus(err.data);
+      if (fromDataStr !== undefined) {
+        return fromDataStr;
+      }
+    }
+    const fromMsg = parseAgyErrorStatus(err.message);
+    if (fromMsg !== undefined) {
+      return fromMsg;
+    }
+    for (const [canonical, status] of Object.entries(CANONICAL_STATUS_TO_HTTP)) {
+      if (err.message.toUpperCase().includes(canonical)) {
+        return status;
+      }
+    }
+    if (err.turnStderrDelta) {
+      return parseAgyErrorStatus(err.turnStderrDelta);
+    }
+    return undefined;
+  }
+  if (err instanceof AgyAcpConnectionError && err.turnStderrDelta) {
+    return parseAgyErrorStatus(err.turnStderrDelta);
+  }
+  return undefined;
 }
 
 /**
  * Compliant OMP `streamSimple` provider implementation wrapping unmodified `agy`
  * as a third-party UI:
- *   - Runs unmodified `agy` headless stream-json mode natively.
+ *   - Uses compliant `agy acp --stdio` by default (`OMP_AGY_TRANSPORT=print` rolls back
+ *     instantly to single-shot `agy -p` stream-json mode).
  *   - Never strips Antigravity tools, never uses `bridge.md` or `--ide-mcp-port`,
  *     never sends OMP's systemPrompt or tool definitions, and never emits toolCall
  *     turns back to OMP's external agent loop.
- *   - Streams live native tool activity (in thinking blocks) and response text
- *     directly into OMP's UI, ending with `stopReason: "stop"`.
+ *   - Streams native thinking (`agent_thought_chunk`), tool progress, and response text
+ *     directly into OMP's UI.
  */
 export function streamAntigravityProvider(
   model: StreamProviderModel,
@@ -1947,6 +2272,7 @@ export function streamAntigravityProvider(
   options?: StreamProviderOptions
 ): AssistantEventStream {
   const stream = new AssistantEventStream();
+  const startedAt = performance.now();
   const sideRequest = isSideRequestOptions(options);
   const output: ProviderAssistantMessage = {
     role: "assistant",
@@ -1968,10 +2294,20 @@ export function streamAntigravityProvider(
 
   let textIndex: number | undefined;
   let thinkingIndex: number | undefined;
+  let thinkingStarted = false;
+  let lastThinkingEndedWithNewline = true;
   let streamedTextLength = 0;
+  let ttftRecorded = false;
   const seenActiveToolSteps = new Set<number>();
   let lastToolBaseLine: string | undefined;
   let consecutiveToolRepeat = 0;
+
+  const markTtft = () => {
+    if (!ttftRecorded) {
+      ttftRecorded = true;
+      output.ttft = Math.max(0, Math.round(performance.now() - startedAt));
+    }
+  };
 
   const closeText = () => {
     if (textIndex === undefined) {
@@ -2003,6 +2339,8 @@ export function streamAntigravityProvider(
       });
     }
     thinkingIndex = undefined;
+    thinkingStarted = false;
+    lastThinkingEndedWithNewline = true;
   };
 
   const pushThinking = (delta: string) => {
@@ -2018,6 +2356,8 @@ export function streamAntigravityProvider(
     const block = output.content[thinkingIndex];
     if (block?.type === "thinking") {
       block.thinking += delta;
+      thinkingStarted = true;
+      lastThinkingEndedWithNewline = delta.endsWith("\n");
       stream.push({
         type: "thinking_delta",
         contentIndex: thinkingIndex,
@@ -2025,6 +2365,23 @@ export function streamAntigravityProvider(
         partial: output,
       });
     }
+  };
+
+  const pushToolLine = (toolName: string, paramsSummary?: string) => {
+    const baseLine = paramsSummary
+      ? `[agy: ${toolName}] ${paramsSummary}`
+      : `[agy: ${toolName}]`;
+    let renderedLine: string;
+    if (baseLine === lastToolBaseLine) {
+      consecutiveToolRepeat += 1;
+      renderedLine = `${baseLine} (×${consecutiveToolRepeat})\n`;
+    } else {
+      lastToolBaseLine = baseLine;
+      consecutiveToolRepeat = 1;
+      renderedLine = `${baseLine}\n`;
+    }
+    const prefix = thinkingStarted && !lastThinkingEndedWithNewline ? "\n" : "";
+    pushThinking(`${prefix}${renderedLine}`);
   };
 
   const pushText = (delta: string) => {
@@ -2057,6 +2414,9 @@ export function streamAntigravityProvider(
   ) => {
     closeText();
     closeThinking();
+    if (output.duration === undefined) {
+      output.duration = Math.max(0, Math.round(performance.now() - startedAt));
+    }
     output.stopReason = reason;
     output.errorMessage = message;
     if (errorStatus !== undefined) {
@@ -2078,6 +2438,18 @@ export function streamAntigravityProvider(
   stream.push({ type: "start", partial: output });
 
   (async () => {
+    const rawEnv = options?.env ?? process.env;
+    const transport = resolveProviderTransport(rawEnv);
+    const uiCtx = options?.uiContext;
+    const hasInteractiveUi =
+      uiCtx?.hasUI === true && typeof uiCtx.ui?.select === "function";
+    const policy = resolveAcpExecutionPolicy({
+      sideRequest,
+      toolChoice: options?.toolChoice,
+      hasInteractiveUi,
+      env: rawEnv,
+    });
+
     const extracted = extractProviderPrompt(context.messages ?? [], {
       isolateConversation: sideRequest,
     });
@@ -2086,114 +2458,254 @@ export function streamAntigravityProvider(
       minimizeEffort: options?.minimizeEffort,
       disableReasoning: options?.disableReasoning,
     });
-    const mode: AgyMode | undefined =
-      sideRequest && options?.toolChoice === "none" ? "plan" : undefined;
 
     if (extracted.conversationId) {
       setConversationPayload(extracted.conversationId);
     }
 
+    // Shared trust-boundary validation executed identically before branching into ACP or print.
     const validated = validateInvocationParams(
       {
         prompt: extracted.prompt,
         cwd: baseCwd,
         model: model.id,
         effort,
-        mode,
+        mode: policy.mode,
         conversation_id: extracted.conversationId,
         disable_slash_commands: true,
       },
       baseCwd
     );
 
-    const summary = await runAgySubagent(validated, {
-      binary: options?.binary,
-      env: options?.env,
-      signal: options?.signal,
-      onEvent: (event) => {
-        if (event.event === "init") {
-          setConversationPayload(event.conversationId);
-          return;
-        }
-        if (event.event !== "step_update") {
-          return;
-        }
-        if (!output.providerPayload && event.conversationId) {
-          setConversationPayload(event.conversationId);
-        }
-        if (event.stepType === "tool" && event.state === "ACTIVE") {
-          if (event.stepIndex >= 0) {
-            if (seenActiveToolSteps.has(event.stepIndex)) {
-              return;
+    if (transport === "print") {
+      const summary = await runAgySubagent(validated, {
+        binary: options?.binary,
+        env: options?.env,
+        signal: options?.signal,
+        onEvent: (event) => {
+          if (event.event === "init") {
+            setConversationPayload(event.conversationId);
+            return;
+          }
+          if (event.event !== "step_update") {
+            return;
+          }
+          if (!output.providerPayload && event.conversationId) {
+            setConversationPayload(event.conversationId);
+          }
+          if (event.stepType === "tool" && event.state === "ACTIVE") {
+            if (event.stepIndex >= 0) {
+              if (seenActiveToolSteps.has(event.stepIndex)) {
+                return;
+              }
+              seenActiveToolSteps.add(event.stepIndex);
             }
-            seenActiveToolSteps.add(event.stepIndex);
+            pushToolLine(event.toolName ?? "tool", event.toolParamsSummary);
+          } else if (event.stepType === "agent_response" && event.textDelta) {
+            pushText(event.textDelta);
           }
-          const toolName = event.toolName ?? "tool";
-          const baseLine = event.toolParamsSummary
-            ? `[agy: ${toolName}] ${event.toolParamsSummary}`
-            : `[agy: ${toolName}]`;
-          let renderedLine: string;
-          if (baseLine === lastToolBaseLine) {
-            consecutiveToolRepeat += 1;
-            renderedLine = `${baseLine} (×${consecutiveToolRepeat})\n`;
-          } else {
-            lastToolBaseLine = baseLine;
-            consecutiveToolRepeat = 1;
-            renderedLine = `${baseLine}\n`;
-          }
-          pushThinking(renderedLine);
-        } else if (event.stepType === "agent_response" && event.textDelta) {
-          pushText(event.textDelta);
-        }
-      },
-    });
+        },
+      });
 
-    output.duration = Math.max(0, Math.round(summary.durationSeconds * 1000));
-    if (summary.ttftMs !== undefined) {
-      output.ttft = summary.ttftMs;
-    }
-
-    if (summary.usage) {
-      output.usage.input = summary.usage.inputTokens;
-      output.usage.output = summary.usage.outputTokens;
-      output.usage.cacheRead = summary.usage.cacheReadTokens;
-      output.usage.cacheWrite = 0;
-      if (summary.usage.thinkingTokens > 0) {
-        output.usage.reasoningTokens = summary.usage.thinkingTokens;
+      output.duration = Math.max(0, Math.round(summary.durationSeconds * 1000));
+      if (summary.ttftMs !== undefined) {
+        output.ttft = summary.ttftMs;
       }
-      output.usage.totalTokens =
-        summary.usage.inputTokens +
-        summary.usage.outputTokens +
-        summary.usage.cacheReadTokens;
-    }
-    if (summary.contextTokens !== undefined) {
-      output.usage.contextTokens = summary.contextTokens;
-    }
 
-    if (summary.conversationId) {
-      setConversationPayload(summary.conversationId);
-    }
+      if (summary.usage) {
+        output.usage.input = summary.usage.inputTokens;
+        output.usage.output = summary.usage.outputTokens;
+        output.usage.cacheRead = summary.usage.cacheReadTokens;
+        output.usage.cacheWrite = 0;
+        if (summary.usage.thinkingTokens > 0) {
+          output.usage.reasoningTokens = summary.usage.thinkingTokens;
+        }
+        output.usage.totalTokens =
+          summary.usage.inputTokens +
+          summary.usage.outputTokens +
+          summary.usage.cacheReadTokens;
+      }
+      if (summary.contextTokens !== undefined) {
+        output.usage.contextTokens = summary.contextTokens;
+      }
 
-    if (!summary.ok) {
-      failOutput(
-        summary.aborted ? "aborted" : "error",
-        summary.error ?? "Antigravity CLI failed.",
-        summary.errorStatus
-      );
+      if (summary.conversationId) {
+        setConversationPayload(summary.conversationId);
+      }
+
+      if (!summary.ok) {
+        failOutput(
+          summary.aborted ? "aborted" : "error",
+          summary.error ?? "Antigravity CLI failed.",
+          summary.errorStatus
+        );
+        return;
+      }
+
+      if (streamedTextLength === 0 && summary.response.length > 0) {
+        pushText(summary.response);
+      }
+
+      closeText();
+      closeThinking();
+      output.stopReason = "stop";
+      stream.push({ type: "done", reason: "stop", message: output });
       return;
     }
 
-    if (streamedTextLength === 0 && summary.response.length > 0) {
-      pushText(summary.response);
-    }
+    // Compliant `agy acp --stdio` transport path.
+    const mcpServers = policy.attachMcpServers ? parseExtraMcpServersEnv(rawEnv) : [];
+    const binary = options?.binary ?? resolveAgyBinary({ env: options?.env });
+    const cleanedEnv = buildAgyEnv(options?.env);
 
-    closeText();
-    closeThinking();
-    output.stopReason = "stop";
-    stream.push({ type: "done", reason: "stop", message: output });
+    const ownsPool = options?.acpPool === undefined;
+    const pool = options?.acpPool ?? new AgyAcpPool();
+
+    const runAcpAttempt = (attemptParams: ValidatedAgyParams) =>
+      pool.runPrompt({
+        binary,
+        env: cleanedEnv,
+        role: policy.role,
+        autoApprove: policy.autoApprove,
+        cwd: attemptParams.cwd,
+        prompt: attemptParams.prompt,
+        model: attemptParams.model,
+        effort: attemptParams.effort,
+        mode: policy.mode,
+        conversationId: attemptParams.conversationId,
+        isolateConversation: sideRequest,
+        mcpServers,
+        signal: options?.signal,
+        onSessionReady: (sid) => {
+          setConversationPayload(sid);
+        },
+        onUpdate: (update) => {
+          if (update.kind === "thought") {
+            markTtft();
+            pushThinking(update.text);
+          } else if (update.kind === "text") {
+            markTtft();
+            pushText(update.text);
+          } else if (update.kind === "tool") {
+            markTtft();
+            const toolName = update.name ?? update.title ?? "tool";
+            const summary = summarizeToolParameters(update.rawInput) ??
+              (update.name && update.title && update.title !== update.name
+                ? update.title
+                : undefined);
+            pushToolLine(toolName, summary);
+          }
+        },
+        onPermissionRequest: (req) =>
+          handleAcpPermissionRequest(req, {
+            hasUI: uiCtx?.hasUI === true,
+            ui: uiCtx?.ui,
+            promptQueue: uiCtx?.promptQueue,
+            sideNoTools: policy.sideNoTools,
+            autoApprove: policy.autoApprove,
+            signal: options?.signal,
+          }),
+      });
+
+    try {
+      let result;
+      try {
+        result = await runAcpAttempt(validated);
+      } catch (err) {
+        if (
+          err instanceof AgyAcpSessionNotFoundError &&
+          !sideRequest &&
+          validated.conversationId
+        ) {
+          // Deterministic self-healing when prior session UUID is missing on disk (-32002 / -32603).
+          output.providerPayload = undefined;
+          const recovered = extractProviderPrompt(context.messages ?? [], {
+            isolateConversation: true,
+          });
+          const recoveredValidated = validateInvocationParams(
+            {
+              prompt: recovered.prompt,
+              cwd: baseCwd,
+              model: model.id,
+              effort,
+              mode: policy.mode,
+              conversation_id: undefined,
+              disable_slash_commands: true,
+            },
+            baseCwd
+          );
+          result = await runAcpAttempt(recoveredValidated);
+        } else {
+          throw err;
+        }
+      }
+
+      output.duration = Math.max(0, Math.round(performance.now() - startedAt));
+      setConversationPayload(result.sessionId);
+
+      const u = result.usage;
+      if (u) {
+        output.usage.input = u.inputTokens;
+        output.usage.output = u.outputTokens;
+        output.usage.cacheRead = u.cachedReadTokens;
+        output.usage.cacheWrite = u.cachedWriteTokens;
+        if (u.thoughtTokens > 0) {
+          output.usage.reasoningTokens = u.thoughtTokens;
+        }
+        output.usage.totalTokens =
+          u.totalTokens ||
+          u.inputTokens + u.outputTokens + u.cachedReadTokens + u.cachedWriteTokens;
+      }
+
+      const resolvedContextTokens =
+        result.lastUsedContextTokens > 0
+          ? result.lastUsedContextTokens
+          : output.usage.totalTokens > 0
+            ? output.usage.totalTokens
+            : undefined;
+      if (resolvedContextTokens !== undefined) {
+        output.usage.contextTokens = resolvedContextTokens;
+      }
+
+      if (result.stopReason === "cancelled" || options?.signal?.aborted) {
+        if (ownsPool) {
+          await pool.closeAll();
+        }
+        failOutput("aborted", "Antigravity ACP turn cancelled.");
+        return;
+      }
+      if (result.stopReason === "refusal") {
+        if (ownsPool) {
+          await pool.closeAll();
+        }
+        failOutput("error", "Antigravity refused the request.");
+        return;
+      }
+
+      const terminalReason: "stop" | "length" =
+        result.stopReason === "max_tokens" || result.stopReason === "max_turn_requests"
+          ? "length"
+          : "stop";
+
+      if (ownsPool) {
+        await pool.closeAll();
+      }
+      closeText();
+      closeThinking();
+      output.stopReason = terminalReason;
+      stream.push({ type: "done", reason: terminalReason, message: output });
+    } finally {
+      if (ownsPool) {
+        await pool.closeAll();
+      }
+    }
   })().catch((err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
-    failOutput(options?.signal?.aborted ? "aborted" : "error", message);
+    const errorStatus = extractAcpErrorStatus(err);
+    const isCancelRpc = err instanceof AgyAcpRpcError && err.code === -32800;
+    const reason: "aborted" | "error" =
+      options?.signal?.aborted || isAbortError(err) || isCancelRpc ? "aborted" : "error";
+    failOutput(reason, message, errorStatus);
   });
 
   return stream;
@@ -2215,16 +2727,18 @@ interface OmpTypeboxModule {
   Type: OmpTypeboxBuilder;
 }
 
-interface OmpExtensionContext {
-  cwd?: string;
-  ui?: {
-    notify?: (message: string, level?: "info" | "warning" | "error") => void;
-  };
+export interface OmpExtensionContext {
+  readonly cwd?: string;
+  readonly hasUI?: boolean;
+  readonly ui?: OmpExtensionUIContext;
 }
 
-interface OmpExtensionApi {
+export interface OmpExtensionApi {
   typebox: OmpTypeboxModule;
-  on: (event: string, handler: (...args: unknown[]) => unknown) => void;
+  on: (
+    event: string,
+    handler: (event?: unknown, ctx?: OmpExtensionContext) => unknown
+  ) => void;
   registerTool: (definition: Record<string, unknown>) => void;
   registerCommand: (name: string, definition: Record<string, unknown>) => void;
   registerProvider?: (name: string, config: Record<string, unknown>) => void;
@@ -2239,20 +2753,49 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
   const T = pi.typebox.Type;
   let lastSlashConversationId: string | undefined;
 
-  // Register compliant `antigravity` provider wrapping unmodified `agy` headless CLI
-  // as a third-party UI (native ~/.gemini auth, native tools/loop, zero OAuth in OMP).
+  // Instance-scoped UI & ACP pool state (isolated across independent ExtensionRunners).
+  let activeUi: OmpExtensionUIContext | undefined;
+  let activeHasUi = false;
+  const uiPromptQueue = createAbortableSerialQueue();
+  const acpPool = new AgyAcpPool();
+
+  const syncUiContext = (_event?: unknown, ctx?: OmpExtensionContext) => {
+    if (!ctx) {
+      return;
+    }
+    activeHasUi = ctx.hasUI === true;
+    activeUi = ctx.ui;
+  };
+
+  // Register compliant `antigravity` provider wrapping unmodified `agy` (`agy acp --stdio`
+  // default, `OMP_AGY_TRANSPORT=print` rollback) as a third-party UI: native ~/.gemini auth,
+  // native tools/loop, zero OAuth in OMP.
   pi.registerProvider?.(ANTIGRAVITY_PROVIDER_ID, {
     api: ANTIGRAVITY_PROVIDER_API,
     baseUrl: "local://antigravity-cli",
     apiKey: "native-agy-auth",
     compat: { officialEndpoint: true },
     models: ANTIGRAVITY_MODELS,
-    streamSimple: streamAntigravityProvider,
+    streamSimple: (
+      model: StreamProviderModel,
+      context: StreamProviderContext,
+      options?: StreamProviderOptions
+    ) =>
+      streamAntigravityProvider(model, context, {
+        ...options,
+        acpPool: options?.acpPool ?? acpPool,
+        uiContext: options?.uiContext ?? {
+          hasUI: activeHasUi,
+          ui: activeUi,
+          promptQueue: uiPromptQueue,
+        },
+      }),
   });
 
-  // Disable OMP's built-in `antigravity-cli` raw-model-proxy provider so OMP never
-  // extracts/refreshes Antigravity OAuth tokens or hijacks `agy acp --agent bridge`.
-  pi.on("session_start", () => {
+  // Disable OMP's built-in `antigravity-cli` raw-model-proxy provider and bind live UI state.
+  // OMP invokes lifecycle handlers as `(event, ctx)` — tolerate zero-arg calls in unit tests.
+  pi.on("session_start", (_event, ctx) => {
+    syncUiContext(_event, ctx);
     try {
       pi.unregisterProvider?.("antigravity-cli");
     } catch {
@@ -2260,8 +2803,20 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     }
   });
 
-  // Ensure detached `agy` child processes do not outlive an OMP session shutdown.
-  pi.on("session_shutdown", () => {
+  pi.on("session_switch", (_event, ctx) => {
+    syncUiContext(_event, ctx);
+  });
+
+  pi.on("before_agent_start", (_event, ctx) => {
+    syncUiContext(_event, ctx);
+  });
+
+  // Ensure detached `agy` child processes (both ACP daemons and print subagents) do not
+  // outlive an OMP session shutdown.
+  pi.on("session_shutdown", async (_event, _ctx) => {
+    activeUi = undefined;
+    activeHasUi = false;
+    await acpPool.closeAll();
     terminateAllActiveAgyChildren();
   });
 
