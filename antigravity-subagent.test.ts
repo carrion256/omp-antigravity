@@ -26,6 +26,7 @@ import antigravitySubagentExtension, {
   parseAgyStreamLine,
   parseSlashCommandArgs,
   resolveAcpExecutionPolicy,
+  resolveAcpMcpServers,
   resolveAgyBinary,
   resolveProviderEffort,
   resolveProviderTransport,
@@ -123,6 +124,8 @@ describe("buildAgyEnv", () => {
       OMP_AGY_MCP_SERVERS_JSON: '[{"name":"s","command":"echo","headers":[{"name":"Authorization","value":"Bearer secret"}]}]',
       OMP_AGY_TRANSPORT: "acp",
       OMP_AGY_ACP_PERMISSIONS: "auto-approve",
+      OMP_AGY_DELEGATE_MCP: "1",
+      OMP_AGY_DELEGATE_BUN: "/usr/bin/bun",
     });
     expect(cleaned.HOME).toBe("/home/alice");
     expect(cleaned.PATH).toBe("/usr/bin");
@@ -131,6 +134,8 @@ describe("buildAgyEnv", () => {
     expect(cleaned.OMP_AGY_MCP_SERVERS_JSON).toBeUndefined();
     expect(cleaned.OMP_AGY_TRANSPORT).toBeUndefined();
     expect(cleaned.OMP_AGY_ACP_PERMISSIONS).toBeUndefined();
+    expect(cleaned.OMP_AGY_DELEGATE_MCP).toBeUndefined();
+    expect(cleaned.OMP_AGY_DELEGATE_BUN).toBeUndefined();
 
     const realSsh = buildAgyEnv({
       HOME: "/home/alice",
@@ -2032,5 +2037,82 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"${acpConvId}","st
         await fn({ type: "session_shutdown" }, {});
       }
     }
+  });
+
+  test("auto-attaches built-in omp-delegate MCP on main sessions only, supports opt-out, depth guard, and user override/merge", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpRoot, "acp-delegate-attach-"));
+    const bunBin = process.execPath;
+
+    // Main session auto-attaches omp-delegate with OMP_DELEGATE_CWD + active OMP_PROFILE
+    const mainDefault = resolveAcpMcpServers({
+      attachMcpServers: true,
+      sessionCwd: dir,
+      env: { ...process.env, OMP_PROFILE: "serious", OMP_AGY_DELEGATE_BUN: bunBin },
+    });
+    expect(mainDefault).toHaveLength(1);
+    const delegateCfg = mainDefault[0]!;
+    expect(delegateCfg.name).toBe("omp-delegate");
+    expect("command" in delegateCfg && delegateCfg.command).toBe(bunBin);
+    expect("args" in delegateCfg && delegateCfg.args[0]?.endsWith("omp-delegate-mcp.ts")).toBe(true);
+    const envPairs = "env" in delegateCfg ? delegateCfg.env : [];
+    expect(envPairs).toContainEqual({ name: "OMP_DELEGATE_CWD", value: dir });
+    expect(envPairs).toContainEqual({ name: "OMP_PROFILE", value: "serious" });
+
+    // Side session always receives []
+    expect(
+      resolveAcpMcpServers({
+        attachMcpServers: false,
+        sessionCwd: dir,
+        env: { ...process.env, OMP_AGY_DELEGATE_BUN: bunBin },
+      })
+    ).toEqual([]);
+
+    // Opt-out via OMP_AGY_DELEGATE_MCP=0 disables auto-attach
+    expect(
+      resolveAcpMcpServers({
+        attachMcpServers: true,
+        sessionCwd: dir,
+        env: { ...process.env, OMP_AGY_DELEGATE_MCP: "0", OMP_AGY_DELEGATE_BUN: bunBin },
+      })
+    ).toEqual([]);
+
+    // Recursion guard at OMP_DELEGATE_DEPTH=2 skips auto-attach
+    expect(
+      resolveAcpMcpServers({
+        attachMcpServers: true,
+        sessionCwd: dir,
+        env: { ...process.env, OMP_DELEGATE_DEPTH: "2", OMP_AGY_DELEGATE_BUN: bunBin },
+      })
+    ).toEqual([]);
+
+    // Extra user server merges alongside built-in omp-delegate
+    const merged = resolveAcpMcpServers({
+      attachMcpServers: true,
+      sessionCwd: dir,
+      env: {
+        ...process.env,
+        OMP_AGY_DELEGATE_BUN: bunBin,
+        OMP_AGY_MCP_SERVERS_JSON: JSON.stringify([
+          { name: "extra-tools", command: "echo", args: ["--hi"], env: [] },
+        ]),
+      },
+    });
+    expect(merged.map((s) => s.name)).toEqual(["omp-delegate", "extra-tools"]);
+
+    // Explicit user omp-delegate overrides built-in entry
+    const overridden = resolveAcpMcpServers({
+      attachMcpServers: true,
+      sessionCwd: dir,
+      env: {
+        ...process.env,
+        OMP_AGY_DELEGATE_BUN: bunBin,
+        OMP_AGY_MCP_SERVERS_JSON: JSON.stringify([
+          { name: "omp-delegate", command: "custom-delegate", args: [], env: [] },
+        ]),
+      },
+    });
+    expect(overridden).toEqual([
+      { name: "omp-delegate", command: "custom-delegate", args: [], env: [] },
+    ]);
   });
 });
