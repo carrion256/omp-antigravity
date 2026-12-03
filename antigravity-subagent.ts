@@ -42,8 +42,8 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-export const DEFAULT_TIMEOUT_SECONDS = 600;
-export const MAX_TIMEOUT_SECONDS = 3600;
+export const DEFAULT_TIMEOUT_SECONDS = 0;
+export const MAX_TIMEOUT_SECONDS = 86400;
 export const MAX_PROMPT_ARG_BYTES = 120 * 1024;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const PROGRESS_THROTTLE_MS = 250;
@@ -472,12 +472,12 @@ export function validateInvocationParams(
   let timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
   if (raw.timeout_seconds !== undefined) {
     const parsed = asFiniteNumber(raw.timeout_seconds);
-    if (parsed === undefined || parsed <= 0 || parsed > MAX_TIMEOUT_SECONDS) {
+    if (parsed === undefined || parsed < 0 || parsed > MAX_TIMEOUT_SECONDS) {
       throw new Error(
-        `timeout_seconds must be a finite number in (0, ${MAX_TIMEOUT_SECONDS}].`
+        `timeout_seconds must be a finite number in [0, ${MAX_TIMEOUT_SECONDS}] (0 disables timeout).`
       );
     }
-    timeoutSeconds = Math.ceil(parsed);
+    timeoutSeconds = parsed === 0 ? 0 : Math.ceil(parsed);
   }
 
   return {
@@ -503,8 +503,10 @@ export function buildAgyArgs(params: ValidatedAgyParams): string[] {
   const args: string[] = [
     `--print=${params.prompt}`,
     "--output-format=stream-json",
-    `--print-timeout=${params.timeoutSeconds}s`,
   ];
+  if (params.timeoutSeconds > 0) {
+    args.push(`--print-timeout=${params.timeoutSeconds}s`);
+  }
   if (params.disableSlashCommands) {
     args.push("--disable-slash-commands");
   }
@@ -852,9 +854,12 @@ export function parseSlashCommandArgs(
       case "--sandbox":
         parsed.sandbox = true;
         break;
-      case "--timeout":
-        parsed.timeout_seconds = Number(takeValue());
+      case "--timeout": {
+        const rawTimeout = takeValue().trim();
+        parsed.timeout_seconds =
+          rawTimeout.length > 0 ? Number(rawTimeout) : Number.NaN;
         break;
+      }
       default:
         throw new Error(`Unknown /agy option: ${flag}`);
     }
@@ -919,7 +924,7 @@ export async function runAgySubagent(
   }
 
   let aborted = false;
-  let timedOut = false;
+  let watchdogTimedOut = false;
   let stderrTail = "";
   let spawnError: string | undefined;
   let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -958,13 +963,16 @@ export async function runAgySubagent(
   };
   options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-  // Outer watchdog in case agy's internal --print-timeout hangs.
-  const watchdogMs = (params.timeoutSeconds + 15) * 1000;
-  const watchdogTimer = setTimeout(() => {
-    timedOut = true;
-    terminateChild();
-  }, watchdogMs);
-  watchdogTimer.unref?.();
+  // Outer watchdog only when a finite timeout was requested, in case agy's internal --print-timeout hangs.
+  let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  if (params.timeoutSeconds > 0) {
+    const watchdogMs = (params.timeoutSeconds + 15) * 1000;
+    watchdogTimer = setTimeout(() => {
+      watchdogTimedOut = true;
+      terminateChild();
+    }, watchdogMs);
+    watchdogTimer.unref?.();
+  }
 
   const emitProgress = (force: boolean) => {
     if (!options?.onProgress) {
@@ -1043,7 +1051,9 @@ export async function runAgySubagent(
       }
     }
   } finally {
-    clearTimeout(watchdogTimer);
+    if (watchdogTimer !== undefined) {
+      clearTimeout(watchdogTimer);
+    }
     if (killGraceTimer !== undefined) {
       clearTimeout(killGraceTimer);
     }
@@ -1052,6 +1062,7 @@ export async function runAgySubagent(
 
   const elapsedSeconds = (performance.now() - startedAt) / 1000;
   const result = acc.result;
+  const timedOut = watchdogTimedOut || result?.finishedReason === "print_timeout";
   const response =
     result && result.response.length > 0 ? result.response : acc.accumulatedText;
   const ok =
@@ -1068,10 +1079,12 @@ export async function runAgySubagent(
       error = `Failed to launch agy binary (${binary}): ${spawnError}`;
     } else if (aborted) {
       error = "Aborted by caller.";
-    } else if (timedOut) {
+    } else if (watchdogTimedOut) {
       error = `Timed out after ${params.timeoutSeconds}s.`;
     } else if (result?.error) {
       error = result.error;
+    } else if (timedOut) {
+      error = `Timed out after ${params.timeoutSeconds}s.`;
     } else if (result && result.status !== "SUCCESS") {
       error = `Antigravity returned status ${result.status} (exit ${exitCode ?? "unknown"}).`;
     } else if (exitCode === 0 && result === undefined) {
@@ -1922,7 +1935,7 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     ),
     timeout_seconds: T.Optional(
       T.Number({
-        description: `Timeout in seconds (default ${DEFAULT_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}).`,
+        description: `Optional timeout in seconds (0 = unlimited, waits until turn and background tasks complete; default ${DEFAULT_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}).`,
       })
     ),
   });

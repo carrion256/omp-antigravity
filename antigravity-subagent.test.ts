@@ -8,7 +8,9 @@ import antigravitySubagentExtension, {
   ANTIGRAVITY_PROVIDER_API,
   ANTIGRAVITY_PROVIDER_ID,
   AgyStreamAccumulator,
+  DEFAULT_TIMEOUT_SECONDS,
   MAX_PROMPT_ARG_BYTES,
+  MAX_TIMEOUT_SECONDS,
   buildAgyArgs,
   buildAgyEnv,
   extractProviderPrompt,
@@ -186,6 +188,44 @@ describe("validateInvocationParams & buildAgyArgs", () => {
         tmpRoot
       )
     ).toThrow(/safety cap/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", timeout_seconds: -1 }, tmpRoot)
+    ).toThrow(/timeout_seconds/i);
+    expect(() =>
+      validateInvocationParams(
+        { prompt: "hi", timeout_seconds: MAX_TIMEOUT_SECONDS + 1 },
+        tmpRoot
+      )
+    ).toThrow(/timeout_seconds/i);
+    expect(() =>
+      validateInvocationParams({ prompt: "hi", timeout_seconds: Number.NaN }, tmpRoot)
+    ).toThrow(/timeout_seconds/i);
+  });
+
+  test("defaults to unlimited timeout (omitting --print-timeout) and accepts explicit 0 or positive values", () => {
+    expect(DEFAULT_TIMEOUT_SECONDS).toBe(0);
+
+    const defaultParams = validateInvocationParams({ prompt: "wait for tests" }, tmpRoot);
+    expect(defaultParams.timeoutSeconds).toBe(0);
+    expect(buildAgyArgs(defaultParams).some((a) => a.startsWith("--print-timeout"))).toBe(
+      false
+    );
+
+    const zeroParams = validateInvocationParams(
+      { prompt: "wait for tests", timeout_seconds: 0 },
+      tmpRoot
+    );
+    expect(zeroParams.timeoutSeconds).toBe(0);
+    expect(buildAgyArgs(zeroParams).some((a) => a.startsWith("--print-timeout"))).toBe(
+      false
+    );
+
+    const fractionalParams = validateInvocationParams(
+      { prompt: "quick check", timeout_seconds: 0.5 },
+      tmpRoot
+    );
+    expect(fractionalParams.timeoutSeconds).toBe(1);
+    expect(buildAgyArgs(fractionalParams)).toContain("--print-timeout=1s");
   });
 });
 
@@ -310,6 +350,13 @@ describe("parseSlashCommandArgs", () => {
 
     expect(() => parseSlashCommandArgs("--continue hello")).toThrow(/No previous/i);
     expect(() => parseSlashCommandArgs("--unknown foo")).toThrow(/Unknown/i);
+
+    const noTimeout = parseSlashCommandArgs("--timeout 0 run tests");
+    expect(noTimeout.timeout_seconds).toBe(0);
+    expect(validateInvocationParams(noTimeout, tmpRoot).timeoutSeconds).toBe(0);
+
+    const emptyTimeout = parseSlashCommandArgs('--timeout="" run tests');
+    expect(() => validateInvocationParams(emptyTimeout, tmpRoot)).toThrow(/timeout_seconds/i);
   });
 });
 
@@ -402,6 +449,26 @@ exit 0
     expect(summary.ok).toBe(false);
     expect(summary.exitCode).toBe(0);
     expect(summary.error).toContain("without emitting a stream-json result event");
+  });
+
+  test("records timedOut=true while preserving agy's print_timeout error details", async () => {
+    const stub = path.join(tmpRoot, "fake-agy-print-timeout.sh");
+    makeExecutable(
+      stub,
+      `#!/usr/bin/env bash
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"44444444-4444-4444-8444-444444444444","status":"ERROR","response":"","error":"print timeout after 1m0s while the agent was waiting on 1 background task(s); the response may be incomplete; terminated 44444444-4444-4444-8444-444444444444/task-1","duration_seconds":60,"num_turns":1,"finished_reason":"print_timeout"}}'
+exit 3
+`
+    );
+
+    const params = validateInvocationParams({ prompt: "slow", timeout_seconds: 60 }, tmpRoot);
+    const summary = await runAgySubagent(params, { binary: stub });
+
+    expect(summary.ok).toBe(false);
+    expect(summary.timedOut).toBe(true);
+    expect(summary.exitCode).toBe(3);
+    expect(summary.error).toContain("print timeout after 1m0s");
+    expect(summary.error).toContain("task-1");
   });
 });
 
@@ -536,6 +603,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"33333333-3333-433
     expect(passedArgv).toContain("--print=Say hello");
     expect(passedArgv).toContain("--model=gemini-4-neon");
     expect(passedArgv).toContain("--effort=xhigh");
+    expect(passedArgv).not.toContain("--print-timeout");
     expect(passedArgv).not.toContain("XXXX");
     expect(passedArgv).not.toContain("--gemini-dir");
     expect(passedArgv).not.toContain("--ide-mcp-port");
