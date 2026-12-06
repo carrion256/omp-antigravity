@@ -27,12 +27,14 @@ import {
   AgyAcpPool,
   AgyAcpRpcError,
   AgyAcpSessionNotFoundError,
+  discoverAgyAcpSessionCatalog,
   isAbortError,
   parseExtraMcpServersEnv,
   type AgyAcpMcpServerConfig,
   type AgyAcpPermissionDecision,
   type AgyAcpPermissionRequest,
   type AgyAcpPoolRole,
+  type AgyAcpSessionCatalog,
 } from "./agy-acp.ts";
 
 export type AgyEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -376,6 +378,7 @@ const STRIPPED_AGY_ENV_KEYS: ReadonlySet<string> = new Set([
   "OMP_AGY_ACP_PERMISSIONS",
   "OMP_AGY_DELEGATE_MCP",
   "OMP_AGY_DELEGATE_BUN",
+  "OMP_AGY_DISCOVER_MODELS",
 ]);
 
 export function buildAgyEnv(
@@ -1397,7 +1400,7 @@ function agyModel(
           thinking: {
             mode: "effort" as const,
             efforts,
-            defaultLevel: "high" as const,
+            defaultLevel: efforts.includes("high") ? ("high" as const) : efforts[efforts.length - 1]!,
             requiresEffort: true as const,
             supportsDisplay: true as const,
           },
@@ -1433,6 +1436,199 @@ const EFFORT_RANK: Readonly<Record<string, number>> = {
   xhigh: 4,
   max: 5,
 };
+
+/** Dedupes, drops values `agy --effort` does not accept, and orders low -> max. */
+function sortEfforts(efforts: Iterable<string>): AgyEffort[] {
+  return [...new Set(efforts)]
+    .filter((effort): effort is AgyEffort => VALID_EFFORTS.has(effort))
+    .sort((a, b) => (EFFORT_RANK[a] ?? 0) - (EFFORT_RANK[b] ?? 0));
+}
+
+/**
+ * Maps the model catalog reported by `agy acp` `session/new` to provider model configs.
+ *
+ * Base model ids come from the `model` config option (falling back to
+ * `models.availableModels` with effort suffixes stripped). Per-model efforts come from the
+ * `<model>-<effort>` variants in `models.availableModels`; a model listed there only bare
+ * (e.g. an orchestrator) has no `thought_level`. When the catalog carries no variants for a
+ * model, known ids keep their static effort metadata and unknown ids use the `thought_level`
+ * options reported for the session's current model. Known ids keep their static context
+ * limits; unknown ids get the default Gemini limits.
+ */
+export function buildAntigravityModelsFromCatalog(
+  catalog: AgyAcpSessionCatalog
+): AntigravityProviderModelConfig[] {
+  const bases = new Map<string, string | undefined>();
+  for (const option of catalog.configOptions.find((c) => c.id === "model")?.options ?? []) {
+    const id = asNonEmptyString(option.value);
+    if (id) {
+      bases.set(id, asNonEmptyString(option.name));
+    }
+  }
+  const basesFromConfig = bases.size > 0;
+
+  const variantEfforts = new Map<string, Set<string>>();
+  const bareIds = new Set<string>();
+  for (const { modelId, name } of catalog.availableModels) {
+    const dash = modelId.lastIndexOf("-");
+    const base = modelId.slice(0, Math.max(0, dash));
+    const effort = modelId.slice(dash + 1);
+    const isVariant =
+      !bases.has(modelId) &&
+      dash > 0 &&
+      VALID_EFFORTS.has(effort) &&
+      (!basesFromConfig || bases.has(base));
+    if (isVariant) {
+      if (!bases.has(base)) {
+        // "Gemini 4 Neon (High)" -> "Gemini 4 Neon"
+        bases.set(base, name?.replace(/\s*\([^()]*\)\s*$/, "") || undefined);
+      }
+      const set = variantEfforts.get(base) ?? new Set<string>();
+      set.add(effort);
+      variantEfforts.set(base, set);
+    } else {
+      bareIds.add(modelId);
+      if (!basesFromConfig && !bases.has(modelId)) {
+        bases.set(modelId, name);
+      }
+    }
+  }
+
+  const thoughtLevels = sortEfforts(
+    (catalog.configOptions.find((c) => c.id === "thought_level")?.options ?? []).flatMap(
+      (option) => (typeof option.value === "string" ? [option.value] : [])
+    )
+  );
+
+  return [...bases].map(([id, reportedName]) => {
+    const known = MODEL_CONFIG_BY_ID.get(id);
+    const variants = variantEfforts.get(id);
+    let efforts: readonly AgyEffort[] | undefined;
+    if (variants) {
+      efforts = sortEfforts(variants);
+    } else if (bareIds.has(id)) {
+      efforts = undefined;
+    } else if (known) {
+      efforts = known.thinking?.efforts;
+    } else {
+      efforts = thoughtLevels;
+    }
+    return agyModel(
+      id,
+      reportedName ?? known?.name ?? id,
+      efforts,
+      known?.contextWindow,
+      known?.maxTokens
+    );
+  });
+}
+
+const MODEL_DISCOVERY_CWD = path.join(os.tmpdir(), "omp-agy-model-discovery");
+export const MODEL_CATALOG_CACHE_TTL_MS = 60 * 60 * 1000;
+const MODEL_CATALOG_CACHE_VERSION = 1;
+
+/** `$XDG_CACHE_HOME/omp-antigravity/agy-model-catalog.json` (default `~/.cache`). */
+export function resolveModelCatalogCachePath(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): string {
+  const cacheHome = asNonEmptyString(env.XDG_CACHE_HOME) ?? path.join(os.homedir(), ".cache");
+  return path.join(cacheHome, "omp-antigravity", "agy-model-catalog.json");
+}
+
+function readCachedModelCatalog(
+  cachePath: string,
+  binary: string,
+  now: number
+): AgyAcpSessionCatalog | undefined {
+  try {
+    const cached: unknown = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    if (
+      !isRecord(cached) ||
+      cached.version !== MODEL_CATALOG_CACHE_VERSION ||
+      cached.binary !== binary ||
+      typeof cached.fetchedAt !== "number" ||
+      now < cached.fetchedAt ||
+      now - cached.fetchedAt >= MODEL_CATALOG_CACHE_TTL_MS ||
+      !isRecord(cached.catalog) ||
+      !Array.isArray(cached.catalog.configOptions) ||
+      !Array.isArray(cached.catalog.availableModels)
+    ) {
+      return undefined;
+    }
+    return cached.catalog as unknown as AgyAcpSessionCatalog;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeCachedModelCatalog(
+  cachePath: string,
+  binary: string,
+  fetchedAt: number,
+  catalog: AgyAcpSessionCatalog
+): void {
+  const tmpPath = `${cachePath}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ version: MODEL_CATALOG_CACHE_VERSION, binary, fetchedAt, catalog })
+    );
+    fs.renameSync(tmpPath, cachePath);
+  } catch {
+    // A cache write failure only costs a re-discovery on the next start.
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+/**
+ * Lists the models the signed-in `agy` account offers. Serves the catalog cached by a
+ * previous discovery with the same `agy` binary for up to `MODEL_CATALOG_CACHE_TTL_MS`;
+ * otherwise spawns one short-lived unmodified `agy acp --stdio` (`initialize` + `session/new`
+ * in an empty directory, then teardown) and caches its catalog. Rejects when `agy` is missing,
+ * not signed in, times out, or reports no models; failures are never cached.
+ */
+export async function discoverAntigravityModels(options?: {
+  readonly binary?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeoutMs?: number;
+  readonly now?: number;
+}): Promise<AntigravityProviderModelConfig[]> {
+  const rawEnv = options?.env ?? process.env;
+  const binary = options?.binary ?? resolveAgyBinary({ env: rawEnv });
+  const cachePath = resolveModelCatalogCachePath(rawEnv);
+  const now = options?.now ?? Date.now();
+
+  const cached = readCachedModelCatalog(cachePath, binary, now);
+  if (cached) {
+    const models = buildAntigravityModelsFromCatalog(cached);
+    if (models.length > 0) {
+      return models;
+    }
+  }
+
+  fs.mkdirSync(MODEL_DISCOVERY_CWD, { recursive: true });
+  const catalog = await discoverAgyAcpSessionCatalog({
+    binary,
+    env: buildAgyEnv(rawEnv),
+    cwd: MODEL_DISCOVERY_CWD,
+    timeoutMs: options?.timeoutMs,
+  });
+  const models = buildAntigravityModelsFromCatalog(catalog);
+  if (models.length === 0) {
+    throw new Error("agy acp session/new reported no models.");
+  }
+  writeCachedModelCatalog(cachePath, binary, now, catalog);
+  return models;
+}
+
+/** Model discovery is on unless `OMP_AGY_DISCOVER_MODELS` is `0`/`false`/`off`/`no`. */
+export function isModelDiscoveryEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): boolean {
+  const flag = asNonEmptyString(env.OMP_AGY_DISCOVER_MODELS)?.toLowerCase();
+  return flag === undefined || !DISABLED_FLAG_VALUES.has(flag);
+}
 
 /**
  * Maps OMP's `options.reasoning` level (plus `minimizeEffort` / `disableReasoning`)
@@ -2906,6 +3102,7 @@ export interface OmpExtensionApi {
   registerTool: (definition: Record<string, unknown>) => void;
   registerCommand: (name: string, definition: Record<string, unknown>) => void;
   registerProvider?: (name: string, config: Record<string, unknown>) => void;
+  logger?: { readonly warn?: (message: string, meta?: Record<string, unknown>) => void };
   unregisterProvider?: (name: string) => void;
   sendMessage?: (
     message: Record<string, unknown>,
@@ -2913,7 +3110,7 @@ export interface OmpExtensionApi {
   ) => void;
 }
 
-export default function antigravitySubagentExtension(pi: OmpExtensionApi): void {
+export default async function antigravitySubagentExtension(pi: OmpExtensionApi): Promise<void> {
   const T = pi.typebox.Type;
   let lastSlashConversationId: string | undefined;
 
@@ -2931,6 +3128,19 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     activeUi = ctx.ui;
   };
 
+  // Ask the signed-in `agy` which models it offers (cached, bounded); on any failure keep the
+  // static roster. Skipped entirely, keeping registration synchronous, when disabled.
+  let models: readonly AntigravityProviderModelConfig[] = ANTIGRAVITY_MODELS;
+  if (isModelDiscoveryEnabled()) {
+    try {
+      models = await discoverAntigravityModels();
+    } catch (err) {
+      pi.logger?.warn?.("antigravity: agy model discovery failed; using the static model list", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   // Register compliant `antigravity` provider wrapping unmodified `agy` (`agy acp --stdio`
   // default, `OMP_AGY_TRANSPORT=print` rollback) as a third-party UI: native ~/.gemini auth,
   // native tools/loop, zero OAuth in OMP.
@@ -2939,7 +3149,7 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     baseUrl: "local://antigravity-cli",
     apiKey: "native-agy-auth",
     compat: { officialEndpoint: true },
-    models: ANTIGRAVITY_MODELS,
+    models,
     streamSimple: (
       model: StreamProviderModel,
       context: StreamProviderContext,
@@ -2998,7 +3208,7 @@ export default function antigravitySubagentExtension(pi: OmpExtensionApi): void 
     model: T.Optional(
       T.String({
         description:
-          "Optional Antigravity model ID (e.g. gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, claude-opus-5-5, claude-sonnet-5-5, gemini-pro-orchestrator-neon). Pair with `effort` for reasoning level; defaults to user's Antigravity settings.",
+          "Optional Antigravity model ID offered by the signed-in agy account (e.g. gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, gemini-pro-orchestrator; `omp models antigravity` lists them). Pair with `effort` for reasoning level; defaults to user's Antigravity settings.",
       })
     ),
     effort: T.Optional(
