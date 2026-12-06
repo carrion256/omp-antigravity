@@ -1449,9 +1449,9 @@ function sortEfforts(efforts: Iterable<string>): AgyEffort[] {
  *
  * Base model ids come from the `model` config option (falling back to
  * `models.availableModels` with effort suffixes stripped). Per-model efforts come from the
- * `<model>-<effort>` variants in `models.availableModels`; a model listed there only bare
- * (e.g. an orchestrator) has no `thought_level`. When the catalog carries no variants for a
- * model, known ids keep their static effort metadata and unknown ids use the `thought_level`
+ * `<model>-<effort>` variants in `models.availableModels`; when the catalog reports such
+ * variants, a model listed there only bare (e.g. an orchestrator) has no `thought_level`.
+ * Otherwise known ids keep their static effort metadata and unknown ids use the `thought_level`
  * options reported for the session's current model. Known ids keep their static context
  * limits; unknown ids get the default Gemini limits.
  */
@@ -1506,7 +1506,7 @@ export function buildAntigravityModelsFromCatalog(
     let efforts: readonly AgyEffort[] | undefined;
     if (variants) {
       efforts = sortEfforts(variants);
-    } else if (bareIds.has(id)) {
+    } else if (variantEfforts.size > 0 && bareIds.has(id)) {
       efforts = undefined;
     } else if (known) {
       efforts = known.thinking?.efforts;
@@ -1537,7 +1537,7 @@ export function resolveModelCatalogCachePath(
 
 function readCachedModelCatalog(
   cachePath: string,
-  binary: string,
+  binaryKey: string,
   now: number
 ): AgyAcpSessionCatalog | undefined {
   try {
@@ -1545,7 +1545,7 @@ function readCachedModelCatalog(
     if (
       !isRecord(cached) ||
       cached.version !== MODEL_CATALOG_CACHE_VERSION ||
-      cached.binary !== binary ||
+      cached.binaryKey !== binaryKey ||
       typeof cached.fetchedAt !== "number" ||
       now < cached.fetchedAt ||
       now - cached.fetchedAt >= MODEL_CATALOG_CACHE_TTL_MS ||
@@ -1563,7 +1563,7 @@ function readCachedModelCatalog(
 
 function writeCachedModelCatalog(
   cachePath: string,
-  binary: string,
+  binaryKey: string,
   fetchedAt: number,
   catalog: AgyAcpSessionCatalog
 ): void {
@@ -1572,7 +1572,7 @@ function writeCachedModelCatalog(
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     fs.writeFileSync(
       tmpPath,
-      JSON.stringify({ version: MODEL_CATALOG_CACHE_VERSION, binary, fetchedAt, catalog })
+      JSON.stringify({ version: MODEL_CATALOG_CACHE_VERSION, binaryKey, fetchedAt, catalog })
     );
     fs.renameSync(tmpPath, cachePath);
   } catch {
@@ -1598,8 +1598,11 @@ export async function discoverAntigravityModels(options?: {
   const binary = options?.binary ?? resolveAgyBinary({ env: rawEnv });
   const cachePath = resolveModelCatalogCachePath(rawEnv);
   const now = options?.now ?? Date.now();
+  // Path plus size and mtime, so an in-place upgrade of the same path re-discovers too.
+  const binaryStat = fs.statSync(binary);
+  const binaryKey = `${binary}:${binaryStat.size}:${binaryStat.mtimeMs}`;
 
-  const cached = readCachedModelCatalog(cachePath, binary, now);
+  const cached = readCachedModelCatalog(cachePath, binaryKey, now);
   if (cached) {
     const models = buildAntigravityModelsFromCatalog(cached);
     if (models.length > 0) {
@@ -1618,7 +1621,7 @@ export async function discoverAntigravityModels(options?: {
   if (models.length === 0) {
     throw new Error("agy acp session/new reported no models.");
   }
-  writeCachedModelCatalog(cachePath, binary, now, catalog);
+  writeCachedModelCatalog(cachePath, binaryKey, now, catalog);
   return models;
 }
 

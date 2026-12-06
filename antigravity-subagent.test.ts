@@ -1418,6 +1418,20 @@ describe("agy model discovery", () => {
       contextWindow: 1_000_000,
       maxTokens: 65_536,
     });
+
+    // availableModels listing only bare ids carries no effort information: known ids keep
+    // their static efforts, unknown ids use thought_level.
+    const bareOnly = buildAntigravityModelsFromCatalog({
+      configOptions: [
+        { id: "model", options: [{ value: "gemini-4-neon" }, { value: "gemini-9-xenon" }] },
+        { id: "thought_level", options: [{ value: "low" }, { value: "high" }] },
+      ],
+      availableModels: [{ modelId: "gemini-4-neon" }, { modelId: "gemini-9-xenon" }],
+    });
+    expect(bareOnly.map((m) => m.thinking?.efforts)).toEqual([
+      ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon")?.thinking?.efforts,
+      ["low", "high"],
+    ]);
   });
 });
 

@@ -93,10 +93,10 @@ bun test
 
 Which models `agy` serves depends on the signed-in account: for example a Gemini Enterprise seat offers `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon` and `gemini-pro-orchestrator`, while a free consumer account offers only `gemini-4-hydrogen`. When the extension loads, it asks the unmodified `agy` which models the account offers instead of advertising a fixed list:
 
-1. It spawns one short-lived `agy acp --stdio` (the same binary and argv the transport uses, with `agy`'s own login), sends `initialize` and `session/new` (`cwd` is an empty scratch directory, `mcpServers: []`), reads the reported catalog, closes the session and stops the process. The exchange is bounded to 5 seconds.
+1. It spawns one short-lived `agy acp --stdio` (the same binary and argv the transport uses, with `agy`'s own login), sends `initialize` and `session/new` (`cwd` is an empty scratch directory, `mcpServers: []`), reads the reported catalog, closes the session and stops the process. `initialize` plus `session/new` are bounded to 5 seconds, followed by a brief teardown (about 1 s for `session/close`, then SIGTERM/SIGKILL).
 2. Base model ids come from the `model` config option. Per-model efforts come from the `<model>-<effort>` variants in `models.availableModels` (`gemini-4-neon-xhigh`, …); a model listed only bare (the orchestrator) has no `thought_level`. Known ids keep their context limits; unknown ids get the default Gemini limits (1M context, 65,536 output tokens).
-3. The raw catalog is cached for one hour in `$XDG_CACHE_HOME/omp-antigravity/agy-model-catalog.json` (default `~/.cache/...`), keyed by the resolved `agy` binary path, so most OMP starts (and subagents) do not spawn `agy`. Delete that file to re-discover immediately, e.g. after switching `agy` accounts; upgrading `agy` changes the binary path and re-discovers.
-4. If `agy` is missing, not signed in, times out, or reports no models, the provider registers the static list below and OMP logs a warning. Failures are not cached.
+3. The raw catalog is cached for one hour in `$XDG_CACHE_HOME/omp-antigravity/agy-model-catalog.json` (default `~/.cache/...`), keyed by the resolved `agy` binary's path, size and modification time, so most OMP starts (and subagents) do not spawn `agy` and an `agy` upgrade re-discovers. Delete that file to re-discover immediately, e.g. after switching `agy` accounts.
+4. If `agy` is missing, not signed in, times out, or reports no models, the provider registers the static list below and reports the error through OMP's extension logger (`pi.logger.warn`). Failures are not cached.
 
 Static fallback list:
 
