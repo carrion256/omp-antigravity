@@ -22,6 +22,8 @@ export const DEFAULT_CANCEL_GRACE_MS = 5_000;
 export const DEFAULT_KILL_GRACE_MS = 3_000;
 export const DEFAULT_SIDE_IDLE_TTL_MS = 60_000;
 export const DEFAULT_CLOSE_TIMEOUT_MS = 3_000;
+export const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 5_000;
+const MODEL_DISCOVERY_KILL_GRACE_MS = 1_000;
 
 const MAX_NON_JSON_TAIL_BYTES = 8 * 1024;
 
@@ -107,6 +109,20 @@ export interface AgyAcpConfigOption {
   readonly category?: string;
   readonly currentValue?: string;
   readonly options?: readonly Readonly<{ value?: string; name?: string }>[];
+}
+
+export interface AgyAcpAvailableModel {
+  readonly modelId: string;
+  readonly name?: string;
+}
+
+/**
+ * Model catalog the signed-in `agy` account reports in its ACP `session/new` result.
+ */
+export interface AgyAcpSessionCatalog {
+  readonly configOptions: readonly AgyAcpConfigOption[];
+  readonly availableModels: readonly AgyAcpAvailableModel[];
+  readonly currentModelId?: string;
 }
 
 export interface AgyAcpPermissionOption {
@@ -539,6 +555,30 @@ function parseConfigOptions(raw: unknown): AgyAcpConfigOption[] | undefined {
     });
   }
   return out;
+}
+
+function parseSessionCatalog(result: unknown): AgyAcpSessionCatalog {
+  if (!isRecord(result)) {
+    return { configOptions: [], availableModels: [] };
+  }
+  const models = isRecord(result.models) ? result.models : undefined;
+  const availableModels: AgyAcpAvailableModel[] = [];
+  if (models && Array.isArray(models.availableModels)) {
+    for (const item of models.availableModels) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const modelId = asNonEmptyString(item.modelId);
+      if (modelId) {
+        availableModels.push({ modelId, name: asNonEmptyString(item.name) });
+      }
+    }
+  }
+  return {
+    configOptions: parseConfigOptions(result.configOptions) ?? [],
+    availableModels,
+    currentModelId: models ? asNonEmptyString(models.currentModelId) : undefined,
+  };
 }
 
 function updateSessionStateFromConfigOptions(
@@ -1347,6 +1387,7 @@ interface SessionLockEntry {
 }
 
 const activeAcpPools = new Set<AgyAcpPool>();
+const activeDiscoveryConnections = new Set<AgyAcpConnection>();
 let acpExitHookInstalled = false;
 
 function ensureAcpExitCleanup(): void {
@@ -1358,6 +1399,13 @@ function ensureAcpExitCleanup(): void {
     for (const pool of [...activeAcpPools]) {
       try {
         pool.closeAllSync();
+      } catch {
+        // Ignore errors during process exit teardown.
+      }
+    }
+    for (const conn of [...activeDiscoveryConnections]) {
+      try {
+        conn.closeSync();
       } catch {
         // Ignore errors during process exit teardown.
       }
@@ -2056,6 +2104,62 @@ export class AgyAcpPool {
       if (cancelTeardownPromise) {
         await cancelTeardownPromise;
       }
+    }
+  }
+}
+
+/**
+ * Reads the signed-in account's model catalog from one short-lived unmodified
+ * `agy acp --stdio` process: `initialize`, `session/new` (no MCP servers), best-effort
+ * `session/close`, then process teardown. The whole exchange is bounded by `timeoutMs`;
+ * any failure (missing binary, auth error, timeout, protocol error) rejects.
+ */
+export async function discoverAgyAcpSessionCatalog(params: {
+  readonly binary: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+  readonly timeoutMs?: number;
+}): Promise<AgyAcpSessionCatalog> {
+  const timeoutMs = params.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const options = resolvePoolOptions({
+    initTimeoutMs: timeoutMs,
+    killGraceMs: MODEL_DISCOVERY_KILL_GRACE_MS,
+    closeTimeoutMs: MODEL_DISCOVERY_KILL_GRACE_MS,
+  });
+  ensureAcpExitCleanup();
+  let spawned = undefined as AgyAcpConnection | undefined;
+  try {
+    // spawnAndInitialize tears the process down itself when `initialize` fails.
+    const conn = await AgyAcpConnection.spawnAndInitialize(
+      params.binary,
+      buildAgyAcpArgs(),
+      params.env,
+      options,
+      (child) => {
+        spawned = child;
+        activeDiscoveryConnections.add(child);
+      }
+    );
+    const result = await conn.request(
+      "session/new",
+      { cwd: params.cwd, mcpServers: [] },
+      { timeoutMs: Math.max(1, deadline - Date.now()) }
+    );
+    const sessionId = isRecord(result) ? asNonEmptyString(result.sessionId) : undefined;
+    if (!sessionId) {
+      throw new AgyAcpConnectionError("ACP session/new did not return a valid sessionId.");
+    }
+    try {
+      await conn.request("session/close", { sessionId }, { timeoutMs: options.closeTimeoutMs });
+    } catch {
+      // Best-effort: the process is torn down below regardless.
+    }
+    return parseSessionCatalog(result);
+  } finally {
+    if (spawned) {
+      await spawned.close();
+      activeDiscoveryConnections.delete(spawned);
     }
   }
 }

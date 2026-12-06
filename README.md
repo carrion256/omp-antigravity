@@ -20,13 +20,7 @@ This extension runs the unmodified `agy` binary with Antigravity's own authentic
 
 1. **Provider `antigravity`** (`api: antigravity-headless-harness`):
    - Speaks standard ACP JSON-RPC 2.0 over stdio (`agy acp --stdio`) by default via `agy-acp.ts`, keeping one warm `"main"` daemon per OMP session (eliminating per-turn cold starts) and routing ephemeral background requests (`recap`, `composer-prediction`, `compaction:handoff`) onto a separate 60 s idle-reaped `"side"` daemon pool.
-   - Exposes base Antigravity models with OMP's native reasoning/effort switch (`--thinking`, `:low`/`:medium`/`:high`/`:xhigh`, and OMP's TUI thinking toggle) mapped via ACP `session/set_config_option` (`model` + `thought_level`, with `session/set_model` fallback):
-     - `antigravity/gemini-4-neon` (`low`, `medium`, `high`, `xhigh`)
-     - `antigravity/gemini-4-carbon` (`low`, `medium`, `high`)
-     - `antigravity/gemini-4-hydrogen` (`low`, `medium`, `high`, `xhigh`)
-     - `antigravity/claude-opus-5-5` (`low`, `medium`, `high`)
-     - `antigravity/claude-sonnet-5-5` (`low`, `medium`, `high`)
-     - `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator`, `antigravity/gemini-pro-orchestrator-argon` (fixed orchestrator models; no `thought_level`)
+   - Exposes the Antigravity models the signed-in `agy` account offers, with OMP's native reasoning/effort switch (`--thinking`, `:low`/`:medium`/`:high`/`:xhigh`, and OMP's TUI thinking toggle) mapped via ACP `session/set_config_option` (`model` + `thought_level`, with `session/set_model` fallback). See [Model discovery](#model-discovery).
    - Streams native thinking (`agent_thought_chunk`) and deduplicated native tool activity (`[agy: <tool>] ...`) into OMP's `thinking` display, streams response text live, reports single-step context occupancy from ACP `usage_update.used`, supports graceful `session/cancel`, and bridges interactive `session/request_permission` prompts through OMP's `ctx.ui.select` when a TUI is active.
    - Persists `conversationId` in OMP session history (`providerPayload.type = "antigravityHeadless"`) so follow-up turns and `omp -c` / `-r` resume the native Antigravity session across processes via `session/resume` (and self-heal via a bounded plain-text handoff if the prior Antigravity conversation was deleted on disk).
    - Attaches the built-in additive `omp-delegate` stdio MCP server (`omp-delegate-mcp.ts`) on primary `"main"` ACP sessions (never on `"side"` turns), exposing `delegate_task` and `list_omp_agents` to Antigravity without touching or replacing Antigravity's native tools. Delegated calls route live through the active OMP profile's `config.yml` (`modelRoles`, `task.agentModelOverrides`, `retry.fallbackChains`, `task.maxConcurrency`, `task.maxRecursionDepth`) and `agents/*.md` definitions (supporting parallel calls and OMP's `orchestrate` keyword workflow).
@@ -51,6 +45,7 @@ This extension runs the unmodified `agy` binary with Antigravity's own authentic
 - `OMP_AGY_MCP_SERVERS_JSON`: optional JSON array of extra additive ACP `mcpServers` entries attached to primary `"main"` sessions only (never attached to ephemeral `"side"` sessions, never replacing native `agy` tools, and stripped from child process environments):
   - Stdio server: `{"name":"omp-delegate","command":"/path/to/server","args":["--stdio"],"env":[{"name":"KEY","value":"VAL"}]}`
   - Remote HTTP/SSE server: `{"type":"http","name":"docs","url":"https://example.com/mcp","headers":[{"name":"Authorization","value":"Bearer ..."}]}`
+- `OMP_AGY_DISCOVER_MODELS`: model discovery toggle (enabled by default; set to `"0"`/`"false"`/`"off"`/`"no"` to always register the static model list).
 
 ## Requirements
 
@@ -93,6 +88,26 @@ bun test
 ```
 
 > Note: On the CLI, pass `--thinking <level>` rather than a `:level` suffix on `--model` for extension-registered providers (OMP parses `:level` on `--model` before extension providers load; `:level` selectors such as `antigravity/gemini-4-neon:xhigh` work in `config.yml` `modelRoles` and inside `/model`).
+
+## Model discovery
+
+Which models `agy` serves depends on the signed-in account: for example a Gemini Enterprise seat offers `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon` and `gemini-pro-orchestrator`, while a free consumer account offers only `gemini-4-hydrogen`. When the extension loads, it asks the unmodified `agy` which models the account offers instead of advertising a fixed list:
+
+1. It spawns one short-lived `agy acp --stdio` (the same binary and argv the transport uses, with `agy`'s own login), sends `initialize` and `session/new` (`cwd` is an empty scratch directory, `mcpServers: []`), reads the reported catalog, closes the session and stops the process. `initialize` plus `session/new` are bounded to 5 seconds, followed by a brief teardown (about 1 s for `session/close`, then SIGTERM/SIGKILL).
+2. Base model ids come from the `model` config option. Per-model efforts come from the `<model>-<effort>` variants in `models.availableModels` (`gemini-4-neon-xhigh`, …); a model listed only bare (the orchestrator) has no `thought_level`. Known ids keep their context limits; unknown ids get the default Gemini limits (1M context, 65,536 output tokens).
+3. The raw catalog is cached for one hour in `$XDG_CACHE_HOME/omp-antigravity/agy-model-catalog.json` (default `~/.cache/...`), keyed by the resolved `agy` binary's path, size and modification time, so most OMP starts (and subagents) do not spawn `agy` and an `agy` upgrade re-discovers. Delete that file to re-discover immediately, e.g. after switching `agy` accounts.
+4. If `agy` is missing, not signed in, times out, or reports no models, the provider registers the static list below and reports the error through OMP's extension logger (`pi.logger.warn`). Failures are not cached.
+
+Static fallback list:
+
+- `antigravity/gemini-4-neon` (`low`, `medium`, `high`, `xhigh`)
+- `antigravity/gemini-4-carbon` (`low`, `medium`, `high`)
+- `antigravity/gemini-4-hydrogen` (`low`, `medium`, `high`, `xhigh`)
+- `antigravity/claude-opus-5-5` (`low`, `medium`, `high`)
+- `antigravity/claude-sonnet-5-5` (`low`, `medium`, `high`)
+- `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator`, `antigravity/gemini-pro-orchestrator-argon` (fixed orchestrator models; no `thought_level`)
+
+`omp models antigravity` shows the list in effect.
 
 ## Binary resolution
 

@@ -13,9 +13,12 @@ import antigravitySubagentExtension, {
   MAX_PROMPT_ARG_BYTES,
   MAX_PROMPT_STDIN_BYTES,
   MAX_TIMEOUT_SECONDS,
+  MODEL_CATALOG_CACHE_TTL_MS,
   buildAgyArgs,
   buildAgyEnv,
+  buildAntigravityModelsFromCatalog,
   createAbortableSerialQueue,
+  discoverAntigravityModels,
   extractProviderPrompt,
   formatProgressText,
   formatToolResult,
@@ -28,6 +31,7 @@ import antigravitySubagentExtension, {
   resolveAcpExecutionPolicy,
   resolveAcpMcpServers,
   resolveAgyBinary,
+  resolveModelCatalogCachePath,
   resolveProviderEffort,
   resolveProviderTransport,
   runAgySubagent,
@@ -47,13 +51,23 @@ function makeExecutable(filePath: string, content: Buffer | string): void {
   fs.chmodSync(filePath, 0o755);
 }
 
+// Keep extension factories hermetic and synchronous: model discovery would otherwise spawn the
+// host's real `agy`. Discovery tests opt back in explicitly.
+const savedDiscoverModelsEnv = process.env.OMP_AGY_DISCOVER_MODELS;
+
 beforeAll(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-subagent-test-"));
+  process.env.OMP_AGY_DISCOVER_MODELS = "0";
 });
 
 afterAll(() => {
   if (tmpRoot) {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+  if (savedDiscoverModelsEnv === undefined) {
+    delete process.env.OMP_AGY_DISCOVER_MODELS;
+  } else {
+    process.env.OMP_AGY_DISCOVER_MODELS = savedDiscoverModelsEnv;
   }
 });
 
@@ -1063,7 +1077,7 @@ describe("antigravitySubagentExtension OMP wiring", () => {
       Literal: (value: string) => ({ literal: value }),
     };
 
-    antigravitySubagentExtension({
+    await antigravitySubagentExtension({
       typebox: { Type: stubTypebox },
       on: (event, handler) => {
         const list = handlers.get(event) ?? [];
@@ -1122,6 +1136,302 @@ describe("antigravitySubagentExtension OMP wiring", () => {
     );
     expect(res.isError).toBe(true);
     expect(res.content[0]?.text).toContain("bridge");
+  });
+});
+
+/**
+ * Mock `agy acp --stdio` reporting a `session/new` model catalog. MOCK_CATALOG selects the
+ * account shape (`enterprise` mirrors a Gemini Enterprise seat, `consumer` a free account);
+ * MOCK_DISCOVERY_MODE=stall never answers `session/new`, `exit` dies before `initialize`.
+ */
+function createDiscoveryMockAcpBinary(filePath: string): void {
+  makeExecutable(
+    filePath,
+    `#!/usr/bin/env bun
+import * as fs from "node:fs";
+
+const logFile = process.env.MOCK_DISCOVERY_LOG;
+function log(obj: Record<string, unknown>) {
+  if (logFile) fs.appendFileSync(logFile, JSON.stringify({ pid: process.pid, ...obj }) + "\\n");
+}
+log({ event: "spawn", argv: process.argv.slice(2) });
+if (process.env.MOCK_DISCOVERY_MODE === "exit") {
+  process.stderr.write("not signed in\\n");
+  process.exit(3);
+}
+
+const variants = (id: string, name: string, efforts: string[]) =>
+  efforts.map((e) => ({ modelId: id + "-" + e, name: name + " (" + e[0].toUpperCase() + e.slice(1) + ")" }));
+const catalogs: Record<string, Record<string, unknown>> = {
+  enterprise: {
+    models: {
+      currentModelId: "gemini-4-carbon-medium",
+      availableModels: [
+        ...variants("gemini-4-carbon", "Gemini 4 Carbon", ["medium", "high", "low"]),
+        ...variants("gemini-4-neon", "Gemini 4 Neon", ["high", "xhigh", "medium", "low"]),
+        ...variants("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["high", "medium", "low"]),
+        ...variants("gemini-4-argon", "Gemini 4 Argon", ["medium", "high", "low"]),
+        { modelId: "gemini-pro-orchestrator", name: "Orchestrator" },
+      ],
+    },
+    configOptions: [
+      {
+        id: "model",
+        currentValue: "gemini-4-carbon",
+        options: [
+          { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+          { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+          { value: "gemini-pro-orchestrator", name: "Orchestrator" },
+        ],
+      },
+      { id: "thought_level", currentValue: "medium", options: [{ value: "low" }, { value: "medium" }, { value: "high" }] },
+    ],
+  },
+  consumer: {
+    models: { currentModelId: "gemini-4-hydrogen", availableModels: [] },
+    configOptions: [
+      { id: "model", currentValue: "gemini-4-hydrogen", options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+    ],
+  },
+  empty: { models: { availableModels: [] }, configOptions: [] },
+};
+
+function writeOut(obj: Record<string, unknown>) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line) as Record<string, unknown>;
+    log({ event: "rpc", method: msg.method, params: msg.params });
+    if (msg.method === "initialize") {
+      writeOut({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    } else if (msg.method === "session/new") {
+      if (process.env.MOCK_DISCOVERY_MODE === "stall") continue;
+      const catalog = catalogs[process.env.MOCK_CATALOG ?? "enterprise"];
+      writeOut({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "11111111-2222-4333-8444-555555555555", ...catalog } });
+    } else if (msg.method === "session/close") {
+      writeOut({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+});
+`
+  );
+}
+
+describe("agy model discovery", () => {
+  const setup = (name: string, extra: Record<string, string> = {}) => {
+    const dir = path.join(tmpRoot, `discovery-${name}`);
+    const binary = path.join(dir, "mock-agy");
+    createDiscoveryMockAcpBinary(binary);
+    const logFile = path.join(dir, "wire.ndjson");
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      XDG_CACHE_HOME: path.join(dir, "cache"),
+      MOCK_DISCOVERY_LOG: logFile,
+      ...extra,
+    };
+    const readLog = (): Array<Record<string, unknown>> =>
+      fs.existsSync(logFile)
+        ? fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+    return { binary, env, readLog };
+  };
+
+  const isAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  test("discovered enterprise catalog replaces the static roster with per-model efforts", async () => {
+    const { binary, env, readLog } = setup("enterprise");
+    const models = await discoverAntigravityModels({ binary, env });
+
+    expect(models.map((m) => m.id)).toEqual([
+      "gemini-4-carbon",
+      "gemini-4-neon",
+      "gemini-4-hydrogen",
+      "gemini-4-argon",
+      "gemini-pro-orchestrator",
+    ]);
+    const byId = new Map(models.map((m) => [m.id, m]));
+    expect(byId.get("gemini-4-neon")?.thinking?.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+    // The account offers hydrogen without xhigh, unlike the static catalog entry.
+    expect(byId.get("gemini-4-hydrogen")?.thinking?.efforts).toEqual(["low", "medium", "high"]);
+    // Argon is not in the static catalog: reported name, variant efforts, default limits.
+    expect(byId.get("gemini-4-argon")).toMatchObject({
+      name: "Gemini 4 Argon",
+      reasoning: true,
+      thinking: { efforts: ["low", "medium", "high"], defaultLevel: "high" },
+      contextWindow: 1_000_000,
+      maxTokens: 65_536,
+    });
+    const orchestrator = byId.get("gemini-pro-orchestrator");
+    expect(orchestrator?.reasoning).toBe(false);
+    expect(orchestrator?.thinking).toBeUndefined();
+
+    const log = readLog();
+    const spawn = log.find((e) => e.event === "spawn");
+    expect(spawn?.argv).toEqual(["acp", "--stdio"]);
+    const methods = log.filter((e) => e.event === "rpc").map((e) => e.method);
+    expect(methods).toEqual(["initialize", "session/new", "session/close"]);
+    const sessionNew = log.find((e) => e.method === "session/new");
+    expect((sessionNew?.params as Record<string, unknown>).mcpServers).toEqual([]);
+    expect(isAlive(Number(spawn?.pid))).toBe(false);
+  });
+
+  test("serves the cached catalog within the TTL without spawning agy, then refreshes", async () => {
+    const { binary, env, readLog } = setup("cache");
+    const t0 = 1_000_000;
+    await discoverAntigravityModels({ binary, env, now: t0 });
+    expect(fs.existsSync(resolveModelCatalogCachePath(env))).toBe(true);
+
+    const cached = await discoverAntigravityModels({ binary, env, now: t0 + MODEL_CATALOG_CACHE_TTL_MS - 1 });
+    expect(cached.map((m) => m.id)).toContain("gemini-4-argon");
+    expect(readLog().filter((e) => e.event === "spawn")).toHaveLength(1);
+
+    // A different agy binary (e.g. an upgrade) never reuses the cache.
+    const otherBinary = path.join(path.dirname(binary), "mock-agy-2");
+    fs.copyFileSync(binary, otherBinary);
+    await discoverAntigravityModels({ binary: otherBinary, env, now: t0 + 1 });
+    expect(readLog().filter((e) => e.event === "spawn")).toHaveLength(2);
+
+    await discoverAntigravityModels({ binary: otherBinary, env, now: t0 + 1 + MODEL_CATALOG_CACHE_TTL_MS });
+    expect(readLog().filter((e) => e.event === "spawn")).toHaveLength(3);
+  });
+
+  test("consumer catalog lists only what the account offers", async () => {
+    const { binary, env } = setup("consumer", { MOCK_CATALOG: "consumer" });
+    const models = await discoverAntigravityModels({ binary, env });
+    expect(models.map((m) => m.id)).toEqual(["gemini-4-hydrogen"]);
+    // No variants reported: the known id keeps its static effort metadata.
+    expect(models[0]?.thinking?.efforts).toEqual(
+      ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-hydrogen")?.thinking?.efforts
+    );
+  });
+
+  test("rejects without caching when agy fails, stalls, or reports no models", async () => {
+    const exited = setup("exit", { MOCK_DISCOVERY_MODE: "exit" });
+    await expect(discoverAntigravityModels({ binary: exited.binary, env: exited.env })).rejects.toThrow();
+    expect(fs.existsSync(resolveModelCatalogCachePath(exited.env))).toBe(false);
+
+    const empty = setup("empty", { MOCK_CATALOG: "empty" });
+    await expect(discoverAntigravityModels({ binary: empty.binary, env: empty.env })).rejects.toThrow(
+      /no models/
+    );
+    expect(fs.existsSync(resolveModelCatalogCachePath(empty.env))).toBe(false);
+
+    const stalled = setup("stall", { MOCK_DISCOVERY_MODE: "stall" });
+    const started = Date.now();
+    await expect(
+      discoverAntigravityModels({ binary: stalled.binary, env: stalled.env, timeoutMs: 400 })
+    ).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const pid = Number(stalled.readLog().find((e) => e.event === "spawn")?.pid);
+    expect(isAlive(pid)).toBe(false);
+  });
+
+  test("extension registers the static roster and warns when discovery fails", async () => {
+    const saved = { flag: process.env.OMP_AGY_DISCOVER_MODELS, bin: process.env.AGY_BIN };
+    process.env.OMP_AGY_DISCOVER_MODELS = "1";
+    process.env.AGY_BIN = path.join(tmpRoot, "missing-agy");
+    const providers = new Map<string, Record<string, unknown>>();
+    const warnings: string[] = [];
+    try {
+      await antigravitySubagentExtension({
+        typebox: {
+          Type: {
+            Object: () => ({}),
+            String: () => ({}),
+            Number: () => ({}),
+            Boolean: () => ({}),
+            Array: () => ({}),
+            Optional: () => ({}),
+            Union: () => ({}),
+            Literal: () => ({}),
+          },
+        },
+        on: () => {},
+        registerTool: () => {},
+        registerCommand: () => {},
+        registerProvider: (name, cfg) => {
+          providers.set(name, cfg);
+        },
+        logger: { warn: (message) => warnings.push(message) },
+      });
+    } finally {
+      process.env.OMP_AGY_DISCOVER_MODELS = saved.flag;
+      if (saved.bin === undefined) {
+        delete process.env.AGY_BIN;
+      } else {
+        process.env.AGY_BIN = saved.bin;
+      }
+    }
+    expect(providers.get(ANTIGRAVITY_PROVIDER_ID)?.models).toBe(ANTIGRAVITY_MODELS);
+    expect(warnings).toHaveLength(1);
+  });
+
+  test("catalog without a model config option groups availableModels variants", () => {
+    const models = buildAntigravityModelsFromCatalog({
+      configOptions: [
+        { id: "thought_level", options: [{ value: "high" }, { value: "low" }, { value: "turbo" }] },
+      ],
+      availableModels: [
+        { modelId: "gemini-9-xenon-low", name: "Gemini 9 Xenon (Low)" },
+        { modelId: "gemini-9-xenon-max", name: "Gemini 9 Xenon (Max)" },
+        { modelId: "gemini-9-krypton", name: "Gemini 9 Krypton" },
+      ],
+    });
+    expect(models).toEqual([
+      expect.objectContaining({
+        id: "gemini-9-xenon",
+        name: "Gemini 9 Xenon",
+        thinking: expect.objectContaining({ efforts: ["low", "max"], defaultLevel: "max" }),
+      }),
+      expect.objectContaining({ id: "gemini-9-krypton", name: "Gemini 9 Krypton", reasoning: false }),
+    ]);
+
+    // Unknown id with no variants at all: efforts from the reported thought_level options.
+    const [unknown] = buildAntigravityModelsFromCatalog({
+      configOptions: [
+        { id: "model", options: [{ value: "gemini-9-xenon" }] },
+        { id: "thought_level", options: [{ value: "high" }, { value: "low" }, { value: "turbo" }] },
+      ],
+      availableModels: [],
+    });
+    expect(unknown).toMatchObject({
+      id: "gemini-9-xenon",
+      name: "gemini-9-xenon",
+      thinking: { efforts: ["low", "high"], defaultLevel: "high" },
+      contextWindow: 1_000_000,
+      maxTokens: 65_536,
+    });
+
+    // availableModels listing only bare ids carries no effort information: known ids keep
+    // their static efforts, unknown ids use thought_level.
+    const bareOnly = buildAntigravityModelsFromCatalog({
+      configOptions: [
+        { id: "model", options: [{ value: "gemini-4-neon" }, { value: "gemini-9-xenon" }] },
+        { id: "thought_level", options: [{ value: "low" }, { value: "high" }] },
+      ],
+      availableModels: [{ modelId: "gemini-4-neon" }, { modelId: "gemini-9-xenon" }],
+    });
+    expect(bareOnly.map((m) => m.thinking?.efforts)).toEqual([
+      ANTIGRAVITY_MODELS.find((m) => m.id === "gemini-4-neon")?.thinking?.efforts,
+      ["low", "high"],
+    ]);
   });
 });
 
