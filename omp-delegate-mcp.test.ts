@@ -534,7 +534,7 @@ describe("OmpDelegateMcpServer stdio protocol & execution", () => {
         expect(observed.strippedMcpJson).toBe(true);
         expect(observed.prompt).toBe("-leading-dash inspect auth boundary");
         expect(observed.appendHasYieldNote).toBe(true);
-        expect(observed.cwd).toBe(workspaceDir);
+        expect(observed.cwd).toBe(fs.realpathSync(workspaceDir));
 
         expect(
           client.notifications.some(
